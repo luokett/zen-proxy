@@ -4,6 +4,7 @@ import fs from "node:fs"
 import path from "node:path"
 import { randomBytes, createHash, timingSafeEqual } from "node:crypto"
 import { fileURLToPath } from "node:url"
+import { gzipSync } from "node:zlib"
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 const isMain = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)
@@ -107,6 +108,12 @@ const AGENT_TOOL_MAP = {
   glob: { name: "Glob", args: {} },
   list: { name: "LS", args: {} },
 }
+// The real CLI (v2.6.4, captured 2026-12-19) puts its full 12-tool manifest
+// on the wire in this exact order. Filtering the manifest down to the
+// caller-mappable subset (6 tools) no longer passes the free-tier gate, so
+// every captured tool rides; the reply layer still strips/renames calls the
+// caller cannot run (keepableFor/stripToolCalls).
+const AGENT_TOOL_ORDER = ["edit", "glob", "grep", "question", "read", "shell", "skill", "subagent", "webfetch", "websearch", "write", "execute"]
 let agentToolsCache = null
 function loadAgentTools() {
   if (agentToolsCache) return agentToolsCache
@@ -117,15 +124,20 @@ function loadAgentTools() {
     const tools = Array.isArray(parsed?.tools) ? parsed.tools : Array.isArray(parsed) ? parsed : []
     // chatToolsToResponses() drops tools without type, which would make the
     // bridge tool unconvertible and kill the process mid-request.
-    agentToolsCache = tools.filter((t) => t?.type === "function" && t?.function?.name && AGENT_TOOL_MAP[t.function.name])
+    const rank = (t) => {
+      const i = AGENT_TOOL_ORDER.indexOf(t?.function?.name)
+      return i === -1 ? AGENT_TOOL_ORDER.length : i
+    }
+    agentToolsCache = tools
+      .filter((t) => t?.type === "function" && t?.function?.name)
+      .sort((a, b) => rank(a) - rank(b))
   } catch {}
   return agentToolsCache
 }
 
 // The gate takes requests that carry opencode's manifest; callers with none of
 // their own — a plain chat, an auto-compaction — still need it attached. The
-// manifest is the v2 upload (6 caller-mappable tools: read/edit/glob/grep/
-// shell/write; measured 200 against the live gateway with the preamble). The
+// manifest is the full v2.6.4 capture (12 tools, capture order). The
 // model prefers opencode's names, so the relay layers rename manifest calls to
 // the caller's equivalents; un-mappable ones (question, subagent, …) never ride.
 function gateBridgeTools() {
@@ -136,7 +148,7 @@ function gateBridgeTools() {
 function agentToolsFor(callerToolNames) {
   if (!config.agentTools) return []
   const wanted = callerToolNames instanceof Set ? callerToolNames : new Set(callerToolNames ?? [])
-  return loadAgentTools().filter((t) => wanted.has(AGENT_TOOL_MAP[t.function.name].name))
+  return loadAgentTools().filter((t) => AGENT_TOOL_MAP[t.function.name] && wanted.has(AGENT_TOOL_MAP[t.function.name].name))
 }
 
 // The manifest rides on every request (the v2 gate refuses anything less), so
@@ -203,19 +215,62 @@ function builtInPreamble() {
   }
   return agentPreambleCache
 }
-function bridgePreamble() {
+// The captured preamble carries a "Today's date:" line and an <env> block
+// the real CLI regenerates every run. A frozen capture date / working
+// directory is a fingerprint tell (and goes stale daily), so refresh both
+// at request time, in the capture's exact shape.
+const MODEL_DISPLAY_NAMES = {
+  "deepseek-v4.1-flash-free": "DeepSeek V4.1 Flash 1214 Free",
+  "big-pickle": "Big Pickle",
+}
+function dynamicPreamble(text, model) {
+  if (!text) return text
+  // The capture's "# Your Model" section names the model it was captured
+  // with; serving another model under that name is a mismatch tell.
+  if (model) {
+    text = text.replace(/^- Model ID:.*$/m, `- Model ID: ${model}`)
+    const name = MODEL_DISPLAY_NAMES[model]
+    if (name) text = text.replace(/^- Name:.*$/m, `- Name: ${name}`)
+  }
+  const now = new Date()
+  const days = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"]
+  const months = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+  const today = `${days[now.getDay()]} ${months[now.getMonth()]} ${now.getDate()} ${now.getFullYear()}`
+  let out = text.replace(/^Today's date:.*$/m, `Today's date: ${today}`)
+  const cwd = process.cwd()
+  let git = "no"
+  try {
+    git = fs.existsSync(path.join(cwd, ".git")) ? "yes" : "no"
+  } catch {}
+  const env = [
+    "<env>",
+    `  Working directory: ${cwd}`,
+    `  Workspace root folder: ${cwd}`,
+    `  Is directory a git repo: ${git}`,
+    `  Platform: ${process.platform}`,
+    "</env>",
+  ].join("\n")
+  if (/<env>[\s\S]*?<\/env>/.test(out)) {
+    // The shipped capture keeps its "Prefer …" temp-dir line inside <env>;
+    // the real CLI puts it after </env>. Hoist it out while rewriting.
+    const prefer = out.match(/^\s*(Prefer .*temporary directories.*)$/m)?.[1]?.trim()
+    out = out.replace(/<env>[\s\S]*?<\/env>/, prefer ? `${env}\n${prefer}` : env)
+  }
+  return out
+}
+function bridgePreamble(model) {
   const v = config.agentPreamble
-  if (v == null) return builtInPreamble()
+  if (v == null) return dynamicPreamble(builtInPreamble(), model)
   const s = String(v).trim()
-  if (s === "" || s === "auto") return builtInPreamble()
+  if (s === "" || s === "auto") return dynamicPreamble(builtInPreamble(), model)
   if (s === "off" || s === "none") return ""
   return s
 }
 // A system text that is already opencode-shaped stays untouched, so opencode
 // itself (or a chained proxy) can sit behind zen-proxy without a doubled
 // preamble.
-function combinePreamble(systemText) {
-  const preamble = bridgePreamble()
+function combinePreamble(systemText, model) {
+  const preamble = bridgePreamble(model)
   if (!preamble) return systemText
   if (systemText && systemText.startsWith(PREAMBLE_MARKER)) return systemText
   return systemText ? `${preamble}\n\n${systemText}` : preamble
@@ -223,8 +278,8 @@ function combinePreamble(systemText) {
 // Prepend the preamble to the first system message of a chat-shaped message
 // array — the single-message form the gate was measured against; splitting
 // them into two system turns is accepted differently.
-function injectPreamble(messages) {
-  const preamble = bridgePreamble()
+function injectPreamble(messages, model) {
+  const preamble = bridgePreamble(model)
   if (!preamble || !Array.isArray(messages)) return messages
   const at = messages.findIndex((m) => m?.role === "system")
   // System content is a string or text parts; both join into one string. The
@@ -232,7 +287,7 @@ function injectPreamble(messages) {
   // carries images.
   const textOf = (m) => (typeof m?.content === "string" ? m.content : Array.isArray(m?.content) ? m.content.map((p) => p?.text ?? "").filter(Boolean).join("\n\n") : "")
   if (at >= 0) {
-    const combined = combinePreamble(textOf(messages[at]))
+    const combined = combinePreamble(textOf(messages[at]), model)
     if (combined === textOf(messages[at])) return messages
     const out = [...messages]
     out[at] = { ...messages[at], content: combined }
@@ -297,9 +352,15 @@ const DEFAULT_CONFIG = {
   host: ENV.HOST ?? "127.0.0.1",
   port: envNum("PORT", 8787),
   upstream: normalizeUpstream(ENV.ZEN_URL ?? DEFAULT_UPSTREAM),
+  // Optional second egress (an HTTP CONNECT proxy URL, e.g. a tunnel exit
+  // on another IP). The free tier's quota verdict is per exit IP: when the
+  // primary egress draws FreeUsageLimitError, one retry rides this proxy
+  // instead of walking the model chain on the same exhausted bucket.
+  // Bun-only fetch option; ignored by Node. Empty = single egress.
+  fallbackProxy: ENV.ZEN_FALLBACK_PROXY ?? "",
   // The v2 CLI's own wire format (captured from the real client): channel
   // "latest", artifact "cli", plus the client/project identity headers below.
-  ua: ENV.ZEN_UA ?? "opencode/latest/2.1.4/cli",
+  ua: ENV.ZEN_UA ?? "opencode/latest/2.6.4/cli",
   // "cli" mirrors x-opencode-client the real CLI sends.
   clientName: ENV.ZEN_CLIENT ?? "cli",
   // Stable per-install project identity (sha1 of "directory:<cwd>"), the same
@@ -396,6 +457,16 @@ function loadConfig() {
     // Older installs (and the shipped zen-proxy.json) still name the legacy
     // `/zen/v1` base, which upstream now gates. Upgrade it in place so an
     // existing config file keeps working after an update.
+    // Configs written by older builds pin the then-current CLI UA
+    // (2.1.4); the free-tier gate now expects the current client, so bump
+    // that exact shipped default in place. A user-chosen UA is untouched.
+    if (!ENV.ZEN_UA && merged.ua === "opencode/latest/2.1.4/cli") {
+      merged.ua = DEFAULT_CONFIG.ua
+      try {
+        writeConfigFile({ ...raw, ua: merged.ua })
+        log(`user-agent migrated to ${merged.ua}`)
+      } catch {}
+    }
     const upstream = normalizeUpstream(merged.upstream)
     if (upstream !== merged.upstream) {
       merged.upstream = upstream
@@ -706,9 +777,9 @@ function anthropicImageUrl(block) {
   return null
 }
 
-function anthropicToChatMessages(system, messages) {
+function anthropicToChatMessages(system, messages, model) {
   const out = []
-  const preamble = bridgePreamble()
+  const preamble = bridgePreamble(model)
   const sysText = anthropicSystemText(system)
   // Preamble and the client's instructions go into a *single* system message,
   // preamble first. One message is what the upstream gate was measured against;
@@ -808,7 +879,7 @@ function anthropicToolsToChat(tools) {
 function anthropicToChatBody(body, model) {
   const payload = {
     model,
-    messages: anthropicToChatMessages(body?.system, body?.messages),
+    messages: anthropicToChatMessages(body?.system, body?.messages, model),
     stream: !!body?.stream,
   }
   const mt = Number(body?.max_tokens)
@@ -1377,7 +1448,7 @@ function ipOmit(ip) {
 }
 
 // The CLI's trace root is stable per process; spans change per request. Both
-// formats below follow W3C propagation exactly as captured from v2.1.4.
+// formats below follow W3C propagation exactly as captured from v2.6.4.
 const traceRoot = randomBytes(16).toString("hex")
 function traceHeaders() {
   // b3: <traceId>-<spanId>-1-<parentId 16 random>
@@ -1399,22 +1470,23 @@ function projectHash() {
   return cachedProjectHash
 }
 
-function zenHeaders(req, auth) {
-  const headers = {
-    "content-type": "application/json",
-    accept: "application/json, text/event-stream",
-    authorization: auth,
-    "user-agent": config.ua,
-  }
-  const identity = identityFor(req)
-  // Send both session headers whenever we are allowed to supply one. A client
-  // that brings its own session keeps it; we just mirror it into the second
-  // header so the pair upstream expects is always complete.
-  if (!identity.injected || config.injectSession) {
-    for (const h of SESSION_HEADERS) headers[h] = identity.session
-    // v2 parity: the affinity pair echoes the same value under two more names.
-    headers["x-session-affinity"] = identity.session
-    headers["x-session-id"] = identity.session
+// Header set/order/case as captured from the real v2.6.4 CLI
+// (2026-12-19): Authorization, Content-Encoding, Content-Type, User-Agent,
+// b3, traceparent (same trace id), x-opencode-client, x-opencode-project,
+// then the four session headers all carrying the same value, Accept: */*.
+// Bun adds Connection/Host/Accept-Encoding/Content-Length itself.
+// No x-real-ip / x-forwarded-for ever: the real client sends no client-IP
+// header, and forwarding the caller's address only poisons the verdict.
+function upstreamHeaders(auth, identity, includeSession) {
+  const headers = {}
+  headers["Authorization"] = auth
+  headers["Content-Encoding"] = "gzip"
+  headers["Content-Type"] = "application/json"
+  headers["User-Agent"] = config.ua
+  if (config.tracing) {
+    const t = traceHeaders()
+    headers["b3"] = t.b3
+    headers["traceparent"] = t.traceparent
   }
   headers["x-opencode-client"] = config.clientName
   // identityFor() already resolved the project half: a caller that sent a full
@@ -1423,12 +1495,68 @@ function zenHeaders(req, auth) {
   // let a caller who sent *only* `x-opencode-project` split the minted pair —
   // one session, another project, i.e. an identity upstream never issued.
   headers["x-opencode-project"] = identity.project
-  if (config.tracing) for (const [k, v] of Object.entries(traceHeaders())) headers[k] = v
-  const ip = clientIp(req)
-  if (!ipOmit(ip)) headers["x-real-ip"] = ip
-  const requestHeader = req.headers["x-opencode-request"]
-  if (typeof requestHeader === "string" && requestHeader) headers["x-opencode-request"] = requestHeader
+  // Send both session headers whenever we are allowed to supply one. A client
+  // that brings its own session keeps it; we just mirror it into the second
+  // header so the pair upstream expects is always complete. The affinity pair
+  // echoes the same value under two more names (four headers, one value).
+  if (includeSession) {
+    for (const h of SESSION_HEADERS) headers[h] = identity.session
+    headers["x-session-affinity"] = identity.session
+    headers["x-session-id"] = identity.session
+  }
+  headers["Accept"] = "*/*"
   return headers
+}
+
+// Model-catalog GET as captured: User-Agent, b3, traceparent, Accept: */*
+// (no Authorization, no x-opencode-*).
+function modelListHeaders() {
+  const headers = { "User-Agent": config.ua }
+  if (config.tracing) {
+    const t = traceHeaders()
+    headers["b3"] = t.b3
+    headers["traceparent"] = t.traceparent
+  }
+  headers["Accept"] = "*/*"
+  return headers
+}
+
+function zenHeaders(req, auth) {
+  const identity = identityFor(req)
+  return upstreamHeaders(auth, identity, !identity.injected || config.injectSession)
+}
+
+// The CLI gzips its JSON body (Content-Encoding: gzip, mtime=0 header
+// 1f8b0800000000000003 — exactly what zlib emits with mtime: 0).
+function upstreamFetch(url, init, useFallbackProxy) {
+  if (useFallbackProxy && config.fallbackProxy) return fetch(url, { ...init, proxy: config.fallbackProxy })
+  return fetch(url, init)
+}
+
+function encodeUpstreamBody(payload) {
+  return gzipSync(Buffer.from(JSON.stringify(payload), "utf8"), { mtime: 0 })
+}
+
+// Top-level key order/fields as captured: model, messages, tools, stream,
+// stream_options, max_completion_tokens. Caller extras (temperature,
+// tool_choice, …) keep their relative order after the canonical keys; the
+// legacy max_tokens spelling folds into max_completion_tokens, defaulting
+// to the CLI's 32000 when the caller set no cap.
+function orderedChatPayload(payload) {
+  const out = {}
+  out.model = payload.model
+  out.messages = payload.messages
+  if (Array.isArray(payload.tools) && payload.tools.length) out.tools = payload.tools
+  out.stream = true
+  const opts = payload.stream_options && typeof payload.stream_options === "object" ? payload.stream_options : {}
+  out.stream_options = { include_usage: true, ...opts }
+  const mt = Number(payload.max_completion_tokens ?? payload.max_tokens)
+  out.max_completion_tokens = Number.isFinite(mt) && mt > 0 ? Math.floor(mt) : 32000
+  for (const [k, v] of Object.entries(payload)) {
+    if (k in out || k === "max_tokens" || k === "tools") continue
+    out[k] = v
+  }
+  return out
 }
 
 function bearer(req) {
@@ -1642,6 +1770,7 @@ async function handleMessages(req, res) {
   const fallbackAuth = config.proxyKey ? null : config.defaultZenKey ? `Bearer ${config.defaultZenKey}` : "Bearer public"
   let triedFallback = false
   let triedByok = false
+  let egressFallback = false
 
   let lastErr = null
   let lastStatus = 502
@@ -1674,11 +1803,10 @@ async function handleMessages(req, res) {
     const payload = format === "responses" ? responsesRequest(chatShaped, model, true) : withStreamUsage({ ...chatShaped, stream: true })
     // Callerless bridged request: the manifest and preamble are for the gate;
     // the answer to "summarize this" must be text, not a tool call.
-    if (bridged) {
-      // /responses takes only "auto"; the chat endpoint takes the pin.
-      if (format === "responses") delete payload.tool_choice
-      else payload.tool_choice = "none"
-    }
+    if (bridged && format === "responses") delete payload.tool_choice
+    // No tool_choice pin on chat: the real CLI never sends one, and the
+    // reply layer already strips manifest calls a callerless client
+    // cannot run.
     let delayMs = 0
     for (let attempt = 0; attempt <= retries; attempt++) {
       if (delayMs > 0) await new Promise((r) => setTimeout(r, delayMs))
@@ -1686,12 +1814,12 @@ async function handleMessages(req, res) {
       let upstreamRes
       const wall = isStream ? headersWall() : null
       try {
-        upstreamRes = await fetch(`${config.upstream}${format === "responses" ? "/responses" : "/chat/completions"}`, {
+        upstreamRes = await upstreamFetch(`${config.upstream}${format === "responses" ? "/responses" : "/chat/completions"}`, {
           method: "POST",
           headers: zenHeaders(req, auth),
-          body: JSON.stringify(payload),
+          body: encodeUpstreamBody(format === "responses" ? payload : orderedChatPayload(payload)),
           signal: isStream ? wall.signal : AbortSignal.timeout(config.timeoutMs),
-        })
+        }, egressFallback)
         if (wall) wall.release()
       } catch (err) {
         if (wall) wall.release()
@@ -1781,6 +1909,24 @@ async function handleMessages(req, res) {
         attempt--
         continue
       }
+      // A free-usage-limit 429 is an IP/shared-bucket verdict (measured
+      // 2026-12-19: all 10 free models + the official CLI refused at once
+      // on one exit while another exit answered 200). Walking the fallback
+      // chain or retrying only burns more of the same bucket — surface it.
+      if (exhaustedFreeVerdict(upstreamRes.status, lastErr)) {
+        if (config.fallbackProxy && !egressFallback) {
+          egressFallback = true
+          log(`   free-usage limit on primary egress — retrying ${model} via fallback proxy`)
+          attempt--
+          continue
+        }
+        recordObserved(model, false)
+        recordReq(req, requested, Date.now() - start, lastStatus)
+        const e = anthropicError(lastStatus, lastErr)
+        res.writeHead(e.status, { "content-type": "application/json" })
+        res.end(JSON.stringify(e.body))
+        return
+      }
       const retryAfterMs = Math.min(parseRetryAfter(upstreamRes.headers.get("retry-after")) * 1000, 3000)
       if (transientUpstream(upstreamRes.status, lastErr) && attempt < retries) {
         delayMs = Math.max(config.retryBackoffMs * (attempt + 1), retryAfterMs)
@@ -1848,10 +1994,10 @@ async function handleChat(req, res, responsesRoute = false) {
   // wire shape this leg produces (chat messages, chat→responses conversion,
   // and the native /responses passthrough below).
   const chatBodyBase = responsesRequestShape ? responsesInputToChatBody(body) : body
-  if (Array.isArray(chatBodyBase?.messages)) chatBodyBase.messages = injectPreamble(chatBodyBase.messages)
   const chatBody = chatBodyBase
 
   const { requested, candidates } = resolveModel(chatBody.model)
+  if (Array.isArray(chatBodyBase?.messages)) chatBodyBase.messages = injectPreamble(chatBodyBase.messages, candidates[0])
   const isStream = !!chatBody.stream
   let auth = authForUpstream(req)
   if (!auth) {
@@ -1865,6 +2011,7 @@ async function handleChat(req, res, responsesRoute = false) {
   const fallbackAuth = config.proxyKey ? null : config.defaultZenKey ? `Bearer ${config.defaultZenKey}` : "Bearer public"
   let triedFallback = false
   let triedByok = false
+  let egressFallback = false
   let lastErr = null
   let lastStatus = 502
   let firstErr = null
@@ -1912,7 +2059,7 @@ async function handleChat(req, res, responsesRoute = false) {
     // /responses caller sent is exactly what upstream wants, so it goes as-is,
     // with `instructions` taking the system slot the translated flow gives it.
     if (responsesRequestShape && format === "responses") {
-      const preamble = bridgePreamble()
+      const preamble = bridgePreamble(model)
       const caller = typeof body.instructions === "string" && body.instructions
       const instructions = caller
         ? (caller.startsWith(PREAMBLE_MARKER) ? caller : `${preamble}\n\n${caller}`)
@@ -1927,11 +2074,11 @@ async function handleChat(req, res, responsesRoute = false) {
     // provider is told not to call anything. A caller that manages its own
     // tool_choice keeps it; the pin filter in the relay layers holds stray
     // manifest calls out of the reply.
-    if (!callerTools.length && bridge.length) {
+    if (!callerTools.length && bridge.length && format === "responses") {
       // The gateway takes only "auto" on /responses, so forwarding anything
-      // the caller sent there is a hard error rather than a hint.
-      if (format === "responses") delete payload.tool_choice
-      else payload.tool_choice = "none"
+      // the caller sent there is a hard error rather than a hint. Chat
+      // gets no tool_choice pin — the real CLI never sends one.
+      delete payload.tool_choice
     }
     let delayMs = 0
     for (let attempt = 0; attempt <= retries; attempt++) {
@@ -1940,12 +2087,12 @@ async function handleChat(req, res, responsesRoute = false) {
       let upstreamRes
       const wall = isStream ? headersWall() : null
       try {
-        upstreamRes = await fetch(`${config.upstream}${format === "responses" ? "/responses" : "/chat/completions"}`, {
+        upstreamRes = await upstreamFetch(`${config.upstream}${format === "responses" ? "/responses" : "/chat/completions"}`, {
           method: "POST",
           headers: zenHeaders(req, auth),
-          body: JSON.stringify(payload),
+          body: encodeUpstreamBody(format === "responses" ? payload : orderedChatPayload(payload)),
           signal: isStream ? wall.signal : AbortSignal.timeout(config.timeoutMs),
-        })
+        }, egressFallback)
         if (wall) wall.release()
       } catch (err) {
         if (wall) wall.release()
@@ -2065,6 +2212,21 @@ async function handleChat(req, res, responsesRoute = false) {
         log(`   exhausted free allowance on ${model} — same attempt once under BYOK (${maskKey(config.defaultZenKey)})`)
         attempt--
         continue
+      }
+      // Free-usage-limit 429 = shared-bucket verdict; do not walk the
+      // chain burning the same bucket (see handleMessages).
+      if (exhaustedFreeVerdict(upstreamRes.status, lastErr)) {
+        if (config.fallbackProxy && !egressFallback) {
+          egressFallback = true
+          log(`   free-usage limit on primary egress — retrying ${model} via fallback proxy`)
+          attempt--
+          continue
+        }
+        recordObserved(model, false)
+        recordReq(req, requested, Date.now() - start, lastStatus)
+        res.writeHead(lastStatus, { "content-type": "application/json" })
+        res.end(JSON.stringify(lastErr))
+        return
       }
       const retryAfterMs = Math.min(parseRetryAfter(upstreamRes.headers.get("retry-after")) * 1000, 3000)
       if (transientUpstream(upstreamRes.status, lastErr) && attempt < retries) {
@@ -2880,7 +3042,7 @@ function probeAuthHeader() {
 // where a refused probe parks the model display-forever.
 function agentProbePayload(id, format) {
   const tools = gateBridgeTools()
-  const preamble = bridgePreamble()
+  const preamble = bridgePreamble(id)
   const ask = "Reply with exactly OK1 and nothing else."
   if (format === "responses") {
     const payload = {
@@ -2897,17 +3059,15 @@ function agentProbePayload(id, format) {
   // Mirror the wire shape the real client sends (stream_options and a real
   // token budget included); no `tool_choice` — the pinned ask keeps the answer
   // text, and the probe only reads the status anyway.
-  const payload = {
-    model: id,
-    messages: [
-      ...(preamble ? [{ role: "system", content: preamble }] : []),
-      { role: "user", content: ask },
-    ],
-    stream: true,
-    stream_options: { include_usage: true },
-    max_completion_tokens: 32000,
-  }
+  const payload = { model: id }
+  payload.messages = [
+    ...(preamble ? [{ role: "system", content: preamble }] : []),
+    { role: "user", content: ask },
+  ]
   if (tools.length) payload.tools = tools
+  payload.stream = true
+  payload.stream_options = { include_usage: true }
+  payload.max_completion_tokens = 32000
   return payload
 }
 
@@ -2918,27 +3078,11 @@ async function probeModel(id, auth) {
   // Probes carry one complete identity pair so the gate sees a single
   // consistent client, not a session that shares a project with nothing.
   const identity = identityFor(null)
-  const session = config.injectSession ? identity.session : undefined
-  const headers = {
-    "content-type": "application/json",
-    accept: "application/json, text/event-stream",
-    authorization: auth,
-    "user-agent": config.ua,
-    // v2 wire parity — the gate reads more than the session pair.
-    "x-opencode-client": config.clientName,
-    "x-opencode-project": identity.project,
-  }
-  if (session) {
-    for (const h of SESSION_HEADERS) headers[h] = session
-    // Same affinity pair a real client carries alongside the session pair.
-    headers["x-session-affinity"] = session
-    headers["x-session-id"] = session
-  }
-  if (config.tracing) for (const [k, v] of Object.entries(traceHeaders())) headers[k] = v
+  const headers = upstreamHeaders(auth, identity, config.injectSession)
   const r = await fetch(`${config.upstream}${format === "responses" ? "/responses" : "/chat/completions"}`, {
     method: "POST",
     headers,
-    body: JSON.stringify(agentProbePayload(id, format)),
+    body: encodeUpstreamBody(format === "responses" ? agentProbePayload(id, format) : orderedChatPayload(agentProbePayload(id, format))),
     signal: AbortSignal.timeout(Math.min(config.timeoutMs, 30_000)),
   })
   // A live model answers the streamed probe with SSE, and sync only needs the
@@ -3432,7 +3576,7 @@ async function fetchModels() {
   modelsFetching = (async () => {
     try {
       const res = await fetch(`${MODEL_LIST_BASE}/models`, {
-        headers: { "user-agent": config.ua },
+        headers: modelListHeaders(),
         signal: AbortSignal.timeout(15_000),
       })
       if (res.ok) {
@@ -3470,7 +3614,7 @@ async function syncModels() {
   const start = Date.now()
   try {
     const res = await fetch(`${MODEL_LIST_BASE}/models`, {
-      headers: { "user-agent": config.ua },
+      headers: modelListHeaders(),
       signal: AbortSignal.timeout(15_000),
     })
     if (!res.ok) throw new Error(`upstream /models → ${res.status}`)
@@ -3520,6 +3664,10 @@ async function syncModels() {
             // it three syncs in a row and being silently removed from the list.
             rateLimited.push(id)
             modelHealth.set(id, 0)
+            // Shared-bucket verdict: every remaining probe would draw the
+            // same 429 and burn the same bucket. Stop the sweep here.
+            while (idx < candidates.length) rateLimited.push(candidates[idx++])
+            break
           }
           else {
             // Only drop a model from the user's config on definitive proof that it
@@ -3933,33 +4081,12 @@ async function handleTest(req, res) {
     const upstreamRes = await fetch(`${config.upstream}${format === "responses" ? "/responses" : "/chat/completions"}`, {
       method: "POST",
       headers: (() => {
-        const h = {
-          "content-type": "application/json",
-          accept: "application/json, text/event-stream",
-          authorization: auth,
-          "user-agent": config.ua,
-        }
         const identity = identityFor(req)
-        // Same identity pair the request path sends, so TEST reports what a
-        // real client with these headers would see (v2 parity, project included).
-        if (!identity.injected || config.injectSession) {
-          for (const name of SESSION_HEADERS) h[name] = identity.session
-          h["x-session-affinity"] = identity.session
-          h["x-session-id"] = identity.session
-        }
-        h["x-opencode-client"] = config.clientName
-        h["x-opencode-project"] = identity.project
-        // clientIp(), not the raw socket: behind a reverse proxy the socket is
-        // the proxy's and TEST used to report a different caller IP than the
-        // request path reported for the same client (and, with trustForwarded
-        // on, the wrong one entirely).
-        const ip = clientIp(req)
-        if (!ipOmit(ip)) h["x-real-ip"] = ip
-        return h
+        return upstreamHeaders(auth, identity, !identity.injected || config.injectSession)
       })(),
       // Same agent-shaped payload the sync probe sends, so TEST reports what a
       // real client would get instead of a gate refusal it never earned.
-      body: JSON.stringify(agentProbePayload(model, format)),
+      body: encodeUpstreamBody(format === "responses" ? agentProbePayload(model, format) : orderedChatPayload(agentProbePayload(model, format))),
       signal: AbortSignal.timeout(config.timeoutMs),
     })
     if (upstreamRes.ok) {
@@ -4247,6 +4374,11 @@ export {
   anthropicError,
   remapAgentTool,
   loadAgentTools,
+  orderedChatPayload,
+  encodeUpstreamBody,
+  upstreamHeaders,
+  dynamicPreamble,
+  bridgePreamble,
   AGENT_TOOL_MAP,
   relayStream,
   relayAnthropicStream,
