@@ -419,6 +419,11 @@ const DEFAULT_CONFIG = {
   // 0 disables. COMPACT_KEEP_TOKENS bounds the verbatim recent tail.
   compactThresholdTokens: envNum("COMPACT_THRESHOLD_TOKENS", 180000),
   compactKeepTokens: envNum("COMPACT_KEEP_TOKENS", 40000),
+  // Past this lower bar, older messages are summarized in the background
+  // (not blocking the request) and cached per session, so crossing the hard
+  // threshold above usually swaps in a ready summary instead of waiting on
+  // a synchronous summary call. 0 disables pre-compaction.
+  compactPreThresholdTokens: envNum("COMPACT_PRE_THRESHOLD_TOKENS", 120000),
 }
 
 // True when the user's own config carries an explicit model list. While it is
@@ -2047,7 +2052,7 @@ function planCompaction(messages, threshold, keepTokens) {
   const old = messages.slice(headEnd, split)
   const oldTokens = old.reduce((n, m) => n + messageTokens(m), 0)
   if (oldTokens < 10000) return null
-  return { head: messages.slice(0, headEnd), old, tail: messages.slice(split), total, oldTokens }
+  return { head: messages.slice(0, headEnd), old, tail: messages.slice(split), total, oldTokens, headEnd, split }
 }
 
 function serializeForSummary(messages) {
@@ -2096,35 +2101,169 @@ async function summarizeText(req, auth, fallbackAuth, model, bridge, text, label
   throw new Error("summary auth failed")
 }
 
+// ---- background incremental pre-compaction --------------------------------
+// Summarizing synchronously at the hard threshold stalls that request for
+// the whole summary call. Instead, once a session passes the lower
+// pre-threshold, older messages are summarized in the background and cached
+// under a session fingerprint; crossing the hard threshold then swaps in
+// the ready summary immediately. Updates are incremental: only messages
+// after the cached summary's coverage are summarized and merged in.
+const compactCache = new Map() // fingerprint -> {summary, coveredCount, coveredHash, pending, updatedAt}
+const COMPACT_CACHE_MAX = 32
+const COMPACT_INCREMENT_MIN_TOKENS = 30000
+
+function hashMessages(messages, upto = messages.length) {
+  const h = createHash("sha256")
+  for (let i = 0; i < Math.min(upto, messages.length); i++) {
+    const m = messages[i]
+    h.update(String(m?.role ?? ""))
+    h.update("\0")
+    h.update(typeof m?.content === "string" ? m.content : JSON.stringify(m?.content ?? ""))
+    h.update("\0")
+    if (m?.tool_calls) h.update(JSON.stringify(m.tool_calls))
+    h.update("\n")
+  }
+  return h.digest("hex")
+}
+
+// Stable as a session grows: leading system/developer messages plus the
+// first few turns never change, later turns only append.
+function sessionFingerprint(messages) {
+  let headEnd = 0
+  while (headEnd < messages.length && (messages[headEnd]?.role === "system" || messages[headEnd]?.role === "developer")) headEnd++
+  return hashMessages(messages, Math.min(messages.length, headEnd + 2)).slice(0, 32)
+}
+
+function cacheSet(key, entry) {
+  compactCache.delete(key)
+  compactCache.set(key, entry)
+  while (compactCache.size > COMPACT_CACHE_MAX) compactCache.delete(compactCache.keys().next().value)
+}
+
+// Summarize a message segment, optionally merging into a prior summary.
+async function summarizeMessages(req, auth, fallbackAuth, model, bridge, messages, priorSummary = "") {
+  const chunks = []
+  let cur = []
+  let curTokens = 0
+  for (const m of messages) {
+    const t = messageTokens(m)
+    if (cur.length && curTokens + t > 90000) { chunks.push(cur); cur = []; curTokens = 0 }
+    cur.push(m); curTokens += t
+  }
+  if (cur.length) chunks.push(cur)
+  const parts = []
+  for (let i = 0; i < chunks.length; i++) {
+    const label = priorSummary && i === 0 ? "newer messages to merge into the prior summary" : `part ${i + 1}/${chunks.length}`
+    const text = (priorSummary && i === 0 ? `Prior summary:\n${priorSummary}\n\nNewer messages:\n` : "") + serializeForSummary(chunks[i])
+    parts.push(await summarizeText(req, auth, fallbackAuth, model, bridge, text, label))
+  }
+  if (!parts.length) return priorSummary
+  return parts.length === 1
+    ? parts[0]
+    : await summarizeText(req, auth, fallbackAuth, model, bridge, parts.join("\n\n---\n\n"), "combined part summaries")
+}
+
+// Bring the cached summary up to plan.split, summarizing only the segment
+// after existing coverage when the prefix still matches. Returns the entry.
+async function refreshCompactCache(key, req, auth, fallbackAuth, model, bridge, messages, plan, summarizeFn, force = false) {
+  const entry = compactCache.get(key)
+  let prior = ""
+  let from = plan.headEnd
+  if (entry?.summary && entry.coveredCount > plan.headEnd && entry.coveredCount <= plan.split &&
+      entry.coveredHash === hashMessages(messages, entry.coveredCount)) {
+    prior = entry.summary
+    from = entry.coveredCount
+  }
+  const segment = messages.slice(from, plan.split)
+  const segmentTokens = segment.reduce((n, m) => n + messageTokens(m), 0)
+  if (prior && !force && segmentTokens < COMPACT_INCREMENT_MIN_TOKENS) return entry
+  if (!segment.length && prior) return entry
+  const summary = await summarizeFn(req, auth, fallbackAuth, model, bridge, segment, prior)
+  if (!summary?.trim()) throw new Error("summary empty")
+  const next = {
+    summary: summary.trim(),
+    coveredCount: plan.split,
+    coveredHash: hashMessages(messages, plan.split),
+    pending: null,
+    updatedAt: Date.now(),
+  }
+  cacheSet(key, next)
+  log(`   pre-compacted context in background: summary covers ${plan.split} messages (~${plan.oldTokens} tokens)`)
+  return next
+}
+
+// Fire-and-forget background refresh; deduped per session, never throws.
+function schedulePreCompaction(key, req, auth, fallbackAuth, model, bridge, messages, plan, summarizeFn) {
+  const entry = compactCache.get(key)
+  if (entry?.pending) return entry.pending
+  // Snapshot headers: the live req may finish before the summary call runs.
+  const reqShim = { headers: { ...(req?.headers ?? {}) } }
+  const snapshot = messages.slice()
+  const pending = refreshCompactCache(key, reqShim, auth, fallbackAuth, model, bridge, snapshot, plan, summarizeFn)
+    .catch((err) => { log(`   background pre-compaction failed (${err.message}); will retry on a later request`); return compactCache.get(key) ?? null })
+    .finally(() => {
+      const cur = compactCache.get(key)
+      if (cur && cur.pending === pending) cur.pending = null
+    })
+  cacheSet(key, { ...(entry ?? {}), pending, updatedAt: entry?.updatedAt ?? Date.now() })
+  return pending
+}
+
+function buildCompacted(plan, summary, extraVerbatim = []) {
+  return [
+    ...plan.head,
+    { role: "system", content: `[Context summary of earlier messages, auto-compacted by zen-proxy]\n${summary}` },
+    ...extraVerbatim,
+    ...plan.tail,
+  ]
+}
+
 // Returns compacted messages, or null to send the original. Never throws:
 // compaction is best-effort and must not break the request it protects.
-async function maybeCompactMessages(req, auth, fallbackAuth, model, messages, bridge) {
+async function maybeCompactMessages(req, auth, fallbackAuth, model, messages, bridge, summarizeFn = summarizeMessages) {
   try {
-    if (modelFormat(model) !== "chat") return null
-    const plan = planCompaction(messages, config.compactThresholdTokens, config.compactKeepTokens)
+    if (modelFormat(model) !== "chat" || !Array.isArray(messages)) return null
+    const hard = config.compactThresholdTokens
+    const pre = config.compactPreThresholdTokens
+    if (!(hard > 0)) return null
+    const total = messages.reduce((n, m) => n + messageTokens(m), 0)
+    const key = sessionFingerprint(messages)
+
+    if (total <= hard) {
+      // Pre-compaction zone: warm the cache in the background, send as-is.
+      if (pre > 0 && pre < hard && total > pre) {
+        const plan = planCompaction(messages, pre, config.compactKeepTokens)
+        if (plan) schedulePreCompaction(key, req, auth, fallbackAuth, model, bridge, messages, plan, summarizeFn)
+      }
+      return null
+    }
+
+    const plan = planCompaction(messages, hard, config.compactKeepTokens)
     if (!plan) return null
-    // Chunk the old messages so each summary call itself fits the context.
-    const chunks = []
-    let cur = []
-    let curTokens = 0
-    for (const m of plan.old) {
-      const t = messageTokens(m)
-      if (cur.length && curTokens + t > 90000) { chunks.push(cur); cur = []; curTokens = 0 }
-      cur.push(m); curTokens += t
+    // A background refresh already in flight covers most of this segment;
+    // waiting for it beats starting a duplicate synchronous summary.
+    const inFlight = compactCache.get(key)?.pending
+    if (inFlight) await inFlight.catch(() => null)
+    const entry = compactCache.get(key)
+    if (entry?.summary && entry.coveredCount > plan.headEnd && entry.coveredCount <= plan.split &&
+        entry.coveredHash === hashMessages(messages, entry.coveredCount)) {
+      // Cache hit: summary + the not-yet-summarized remainder verbatim.
+      // Tool pairs stay intact: remainder and tail both start at user
+      // boundaries chosen by planCompaction / prior plans.
+      const remainder = messages.slice(entry.coveredCount, plan.split)
+      const compacted = buildCompacted(plan, entry.summary, remainder)
+      const newTotal = compacted.reduce((n, m) => n + messageTokens(m), 0)
+      if (newTotal < plan.total && newTotal <= hard + COMPACT_INCREMENT_MIN_TOKENS) {
+        log(`   compacted context from cache: ~${plan.total} -> ~${newTotal} tokens (${remainder.length} recent-old messages kept verbatim)`)
+        // Warm the next increment in the background for the following turns.
+        schedulePreCompaction(key, req, auth, fallbackAuth, model, bridge, messages, plan, summarizeFn)
+        return compacted
+      }
     }
-    if (cur.length) chunks.push(cur)
-    const parts = []
-    for (let i = 0; i < chunks.length; i++) {
-      parts.push(await summarizeText(req, auth, fallbackAuth, model, bridge, serializeForSummary(chunks[i]), `part ${i + 1}/${chunks.length}`))
-    }
-    const summary = parts.length === 1
-      ? parts[0]
-      : await summarizeText(req, auth, fallbackAuth, model, bridge, parts.join("\n\n---\n\n"), "combined part summaries")
-    const compacted = [
-      ...plan.head,
-      { role: "system", content: `[Context summary of ${plan.old.length} earlier messages, auto-compacted by zen-proxy]\n${summary}` },
-      ...plan.tail,
-    ]
+    // No usable cache (or remainder too big): synchronous incremental
+    // summary — only the uncovered segment when a prior summary exists.
+    const refreshed = await refreshCompactCache(key, req, auth, fallbackAuth, model, bridge, messages, plan, summarizeFn, true)
+    const compacted = buildCompacted(plan, refreshed.summary)
     const newTotal = compacted.reduce((n, m) => n + messageTokens(m), 0)
     if (newTotal >= plan.total) return null
     log(`   compacted context: ~${plan.total} -> ~${newTotal} tokens (${plan.old.length} messages summarized, ${plan.tail.length} kept verbatim)`)
@@ -4554,6 +4693,8 @@ export {
   estimateTokens,
   planCompaction,
   maybeCompactMessages,
+  sessionFingerprint,
+  compactCache,
   handleMessages,
   anthropicToChatBody,
   anthropicToChatMessages,
