@@ -412,6 +412,13 @@ const DEFAULT_CONFIG = {
   cacheMs: envNum("CACHE_MS", 30000),
   autoSync: ENV.AUTO_SYNC !== "0",
   autoSyncIntervalMs: envNum("AUTO_SYNC_MS", 3600000),
+  // Auto context compaction: free models cap context at 200K tokens, so a
+  // long agent session draws 429 once it outgrows that. When the estimated
+  // request size passes this threshold, older messages are summarized by the
+  // same upstream model and replaced with a system summary + recent tail.
+  // 0 disables. COMPACT_KEEP_TOKENS bounds the verbatim recent tail.
+  compactThresholdTokens: envNum("COMPACT_THRESHOLD_TOKENS", 180000),
+  compactKeepTokens: envNum("COMPACT_KEEP_TOKENS", 40000),
 }
 
 // True when the user's own config carries an explicit model list. While it is
@@ -1990,6 +1997,144 @@ async function handleMessages(req, res) {
   res.end(JSON.stringify(e.body))
 }
 
+
+// ---- auto context compaction ----------------------------------------------
+// Free models cap context at 200K tokens (paid: 1M). A long agent session
+// eventually exceeds that and every request 429s. When the estimated size
+// passes config.compactThresholdTokens, summarize the older messages with
+// the same upstream model and send system-summary + recent tail instead.
+// Any failure falls back to the original request unchanged.
+
+// Rough token estimate: CJK codepoints ~1 token, everything else ~4 chars
+// per token. Deliberately conservative (overestimates) so compaction fires
+// before the upstream cap, not after.
+function estimateTokens(value) {
+  const text = typeof value === "string" ? value : JSON.stringify(value ?? "")
+  let tokens = 0
+  for (const ch of text) {
+    const cp = ch.codePointAt(0)
+    tokens += cp >= 0x2e80 && cp <= 0x9fff || cp >= 0xf900 && cp <= 0xfaff ? 1 : 0.25
+  }
+  return Math.ceil(tokens)
+}
+
+function messageTokens(m) {
+  return 8 + estimateTokens(m?.content ?? "") + estimateTokens(m?.tool_calls ?? "") + estimateTokens(m?.reasoning_content ?? "")
+}
+
+// Decide the split: leading system/developer messages stay verbatim, the
+// recent tail stays verbatim, everything between is summarized. The tail
+// must start at a user message so tool_calls/tool-result pairs are never
+// split across the boundary (pairs before it are complete and summarized;
+// pairs after it stay intact).
+function planCompaction(messages, threshold, keepTokens) {
+  if (!Array.isArray(messages) || !(threshold > 0)) return null
+  const total = messages.reduce((n, m) => n + messageTokens(m), 0)
+  if (total <= threshold) return null
+  let headEnd = 0
+  while (headEnd < messages.length && (messages[headEnd]?.role === "system" || messages[headEnd]?.role === "developer")) headEnd++
+  // Walk user-message boundaries from the end; keep the largest tail that
+  // fits keepTokens while leaving a worthwhile amount to summarize.
+  let split = -1
+  for (let i = messages.length - 1; i > headEnd; i--) {
+    if (messages[i]?.role !== "user") continue
+    const tailTokens = messages.slice(i).reduce((n, m) => n + messageTokens(m), 0)
+    if (tailTokens > keepTokens && split !== -1) break
+    split = i
+    if (tailTokens > keepTokens) break
+  }
+  if (split <= headEnd) return null
+  const old = messages.slice(headEnd, split)
+  const oldTokens = old.reduce((n, m) => n + messageTokens(m), 0)
+  if (oldTokens < 10000) return null
+  return { head: messages.slice(0, headEnd), old, tail: messages.slice(split), total, oldTokens }
+}
+
+function serializeForSummary(messages) {
+  const clip = (v, n) => {
+    const t = typeof v === "string" ? v : JSON.stringify(v ?? "")
+    return t.length > n ? t.slice(0, n) + "…[truncated]" : t
+  }
+  return messages.map((m) => {
+    let line = `[${m?.role ?? "?"}] ${clip(m?.content ?? "", 6000)}`
+    for (const tc of m?.tool_calls ?? []) line += `\n[tool_call ${tc?.function?.name ?? tc?.name ?? "?"}] ${clip(tc?.function?.arguments ?? "", 2000)}`
+    return line
+  }).join("\n\n")
+}
+
+async function summarizeText(req, auth, fallbackAuth, model, bridge, text, label) {
+  const prompt =
+    `Summarize the following earlier conversation (${label}) so work can continue without it. ` +
+    `Preserve: goals, decisions and their reasons, file paths, code/command state, tool results that matter, ` +
+    `errors and fixes, pending tasks, and any exact values (names, numbers, URLs) that may be needed later. ` +
+    `Be dense and factual; do not invent anything. Output only the summary.\n\n${text}`
+  const payload = withStreamUsage({
+    model,
+    stream: true,
+    messages: injectPreamble([{ role: "user", content: prompt }], model),
+    ...(bridge.length ? { tools: bridge } : {}),
+    max_completion_tokens: 8192,
+  })
+  let useAuth = auth
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const upstreamRes = await upstreamFetch(`${config.upstream}/chat/completions`, {
+      method: "POST",
+      headers: zenHeaders(req, useAuth),
+      body: encodeUpstreamBody(orderedChatPayload(payload)),
+      signal: AbortSignal.timeout(config.timeoutMs),
+    }, false)
+    if (upstreamRes.status === 401 && fallbackAuth && fallbackAuth !== useAuth) {
+      useAuth = fallbackAuth
+      continue
+    }
+    if (!upstreamRes.ok) throw new Error(`summary upstream ${upstreamRes.status}`)
+    const content = await collectChatCompletion(upstreamRes)
+    const summary = content?.choices?.[0]?.message?.content
+    if (typeof summary !== "string" || !summary.trim()) throw new Error("summary empty")
+    return summary.trim()
+  }
+  throw new Error("summary auth failed")
+}
+
+// Returns compacted messages, or null to send the original. Never throws:
+// compaction is best-effort and must not break the request it protects.
+async function maybeCompactMessages(req, auth, fallbackAuth, model, messages, bridge) {
+  try {
+    if (modelFormat(model) !== "chat") return null
+    const plan = planCompaction(messages, config.compactThresholdTokens, config.compactKeepTokens)
+    if (!plan) return null
+    // Chunk the old messages so each summary call itself fits the context.
+    const chunks = []
+    let cur = []
+    let curTokens = 0
+    for (const m of plan.old) {
+      const t = messageTokens(m)
+      if (cur.length && curTokens + t > 90000) { chunks.push(cur); cur = []; curTokens = 0 }
+      cur.push(m); curTokens += t
+    }
+    if (cur.length) chunks.push(cur)
+    const parts = []
+    for (let i = 0; i < chunks.length; i++) {
+      parts.push(await summarizeText(req, auth, fallbackAuth, model, bridge, serializeForSummary(chunks[i]), `part ${i + 1}/${chunks.length}`))
+    }
+    const summary = parts.length === 1
+      ? parts[0]
+      : await summarizeText(req, auth, fallbackAuth, model, bridge, parts.join("\n\n---\n\n"), "combined part summaries")
+    const compacted = [
+      ...plan.head,
+      { role: "system", content: `[Context summary of ${plan.old.length} earlier messages, auto-compacted by zen-proxy]\n${summary}` },
+      ...plan.tail,
+    ]
+    const newTotal = compacted.reduce((n, m) => n + messageTokens(m), 0)
+    if (newTotal >= plan.total) return null
+    log(`   compacted context: ~${plan.total} -> ~${newTotal} tokens (${plan.old.length} messages summarized, ${plan.tail.length} kept verbatim)`)
+    return compacted
+  } catch (err) {
+    log(`   context compaction failed (${err.message}); sending original request`)
+    return null
+  }
+}
+
 async function handleChat(req, res, responsesRoute = false) {
   const start = Date.now()
   let body
@@ -2071,6 +2216,8 @@ async function handleChat(req, res, responsesRoute = false) {
   const mergedTools = bridge.length
     ? [...bridge, ...callerTools.filter((t) => !manifestNames.has(t?.function?.name ?? t?.name))]
     : callerTools
+  const compacted = await maybeCompactMessages(req, auth, fallbackAuth, candidates[0], chatBody.messages, bridge)
+  if (compacted) chatBody.messages = compacted
   const requestBody = bridge.length ? { ...chatBody, tools: mergedTools } : chatBody
   // Same as before: the pin is the caller's own request; only a callerless
   // bridged request changes `tool_choice` (see the loop below).
@@ -4404,6 +4551,9 @@ export {
   requestStats,
   syncState,
   handleChat,
+  estimateTokens,
+  planCompaction,
+  maybeCompactMessages,
   handleMessages,
   anthropicToChatBody,
   anthropicToChatMessages,
