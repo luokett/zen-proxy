@@ -104,3 +104,63 @@ test("pre-compaction warms cache in background; hard threshold hits cache withou
   assert.ok(compacted.length < grown.length)
 })
 
+
+import http from "node:http"
+import zlib from "node:zlib"
+const { zenHeaders } = await import("../zen-proxy.mjs")
+
+test("background pre-compaction actually reaches upstream (mock) with its own session identity", async () => {
+  const seen = []
+  const upstream = http.createServer((req, res) => {
+    const chunks = []
+    req.on("data", (c) => chunks.push(c))
+    req.on("end", () => {
+      seen.push({ session: req.headers["x-opencode-session"], body: zlib.gunzipSync(Buffer.concat(chunks)).toString() })
+      res.writeHead(200, { "content-type": "text/event-stream" })
+      res.end(`data: ${JSON.stringify({ id: "x", model: "deepseek-v4.1-flash-free", choices: [{ delta: { content: "MOCK SUMMARY" }, finish_reason: "stop" }] })}\n\ndata: [DONE]\n\n`)
+    })
+  })
+  await new Promise((r) => upstream.listen(0, "127.0.0.1", r))
+  const prevUpstream = config.upstream
+  config.upstream = `http://127.0.0.1:${upstream.address().port}`
+  config.compactThresholdTokens = 40000
+  config.compactPreThresholdTokens = 20000
+  config.compactKeepTokens = 6000
+  compactCache.clear()
+  try {
+    const req = { headers: { "user-agent": "ZCode/3.16.3" }, socket: { remoteAddress: "127.0.0.1" } }
+    const msgs = [{ role: "system", content: "sys" }]
+    for (let i = 0; i < 3; i++) msgs.push(big("user", 20000), big("assistant", 20000))
+    const result = await maybeCompactMessages(req, "Bearer public", null, "deepseek-v4.1-flash-free", msgs, [])
+    assert.equal(result, null)
+    const key = sessionFingerprint(msgs)
+    await compactCache.get(key)?.pending
+    assert.equal(seen.length, 1, "background summary request should reach upstream")
+    assert.ok(compactCache.get(key)?.summary?.includes("MOCK SUMMARY"))
+    // Summary must not share the caller's session identity: a concurrent
+    // summary stream on the same ses_ id can abort the caller's stream.
+    assert.notEqual(seen[0].session, zenHeaders(req, "Bearer public")["x-opencode-session"])
+  } finally {
+    config.upstream = prevUpstream
+    upstream.close()
+  }
+})
+
+test("failing background summary cools down instead of retrying every request", async () => {
+  config.compactThresholdTokens = 40000
+  config.compactPreThresholdTokens = 20000
+  config.compactKeepTokens = 6000
+  compactCache.clear()
+  let calls = 0
+  const failing = async () => { calls++; throw new Error("summary upstream 429") }
+  const req = { headers: {}, socket: { remoteAddress: "127.0.0.1" } }
+  const msgs = [{ role: "system", content: "sys2" }]
+  for (let i = 0; i < 3; i++) msgs.push(big("user", 20000), big("assistant", 20000))
+  await maybeCompactMessages(req, "Bearer public", null, "deepseek-v4.1-flash-free", msgs, [], failing)
+  const key = sessionFingerprint(msgs)
+  await compactCache.get(key)?.pending
+  assert.equal(calls, 1)
+  await maybeCompactMessages(req, "Bearer public", null, "deepseek-v4.1-flash-free", msgs, [], failing)
+  await compactCache.get(key)?.pending
+  assert.equal(calls, 1, "cooldown should suppress immediate retry")
+})

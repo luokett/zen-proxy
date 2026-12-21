@@ -1442,12 +1442,12 @@ function resolveModel(requested) {
 
 function clientIp(req) {
   if (config.trustForwarded) {
-    const xff = req.headers["x-forwarded-for"]
+    const xff = req?.headers?.["x-forwarded-for"]
     if (typeof xff === "string" && xff.trim()) return xff.split(",")[0].trim()
-    const xri = req.headers["x-real-ip"]
+    const xri = req?.headers?.["x-real-ip"]
     if (typeof xri === "string" && xri.trim()) return xri.trim()
   }
-  return req.socket.remoteAddress ?? ""
+  return req?.socket?.remoteAddress ?? ""
 }
 
 function ipOmit(ip) {
@@ -2084,7 +2084,11 @@ async function summarizeText(req, auth, fallbackAuth, model, bridge, text, label
   for (let attempt = 0; attempt < 2; attempt++) {
     const upstreamRes = await upstreamFetch(`${config.upstream}/chat/completions`, {
       method: "POST",
-      headers: zenHeaders(req, useAuth),
+      // Own session identity per summary call: sharing the caller's ses_ id
+      // puts two concurrent streams on one upstream session, which can abort
+      // the caller's stream mid-thinking. A summary is a separate
+      // conversation, so mint it a separate session+project pair.
+      headers: upstreamHeaders(useAuth, { session: genSessionId().value, project: genProjectHash() }, true),
       body: encodeUpstreamBody(orderedChatPayload(payload)),
       signal: AbortSignal.timeout(config.timeoutMs),
     }, false)
@@ -2111,6 +2115,8 @@ async function summarizeText(req, auth, fallbackAuth, model, bridge, text, label
 const compactCache = new Map() // fingerprint -> {summary, coveredCount, coveredHash, pending, updatedAt}
 const COMPACT_CACHE_MAX = 32
 const COMPACT_INCREMENT_MIN_TOKENS = 30000
+const COMPACT_FAIL_COOLDOWN_MS = 60000
+const COMPACT_INFLIGHT_WAIT_MS = 20000
 
 function hashMessages(messages, upto = messages.length) {
   const h = createHash("sha256")
@@ -2196,11 +2202,22 @@ async function refreshCompactCache(key, req, auth, fallbackAuth, model, bridge, 
 function schedulePreCompaction(key, req, auth, fallbackAuth, model, bridge, messages, plan, summarizeFn) {
   const entry = compactCache.get(key)
   if (entry?.pending) return entry.pending
-  // Snapshot headers: the live req may finish before the summary call runs.
-  const reqShim = { headers: { ...(req?.headers ?? {}) } }
+  // A failing summary (e.g. 429) must not retry on every request, hammering
+  // upstream concurrently with the caller's own stream.
+  if (entry?.lastFailAt && Date.now() - entry.lastFailAt < COMPACT_FAIL_COOLDOWN_MS) return null
+  // Snapshot headers AND socket: the live req may finish before the summary
+  // call runs, and identity/clientIp read req.socket.remoteAddress — a shim
+  // without socket threw TypeError and silently killed every background
+  // summary, leaving the hard threshold to stall on a synchronous summary.
+  const reqShim = { headers: { ...(req?.headers ?? {}) }, socket: { remoteAddress: req?.socket?.remoteAddress ?? "" } }
   const snapshot = messages.slice()
   const pending = refreshCompactCache(key, reqShim, auth, fallbackAuth, model, bridge, snapshot, plan, summarizeFn)
-    .catch((err) => { log(`   background pre-compaction failed (${err.message}); will retry on a later request`); return compactCache.get(key) ?? null })
+    .catch((err) => {
+      log(`   background pre-compaction failed (${err.message}); cooling down before retry`)
+      const cur = compactCache.get(key)
+      if (cur) cur.lastFailAt = Date.now()
+      return cur ?? null
+    })
     .finally(() => {
       const cur = compactCache.get(key)
       if (cur && cur.pending === pending) cur.pending = null
@@ -2243,7 +2260,14 @@ async function maybeCompactMessages(req, auth, fallbackAuth, model, messages, br
     // A background refresh already in flight covers most of this segment;
     // waiting for it beats starting a duplicate synchronous summary.
     const inFlight = compactCache.get(key)?.pending
-    if (inFlight) await inFlight.catch(() => null)
+    if (inFlight) {
+      // Bounded wait: a hung background summary must not stall this request
+      // until the client gives up and reconnects.
+      await Promise.race([
+        inFlight.catch(() => null),
+        new Promise((r) => setTimeout(r, COMPACT_INFLIGHT_WAIT_MS)),
+      ])
+    }
     const entry = compactCache.get(key)
     if (entry?.summary && entry.coveredCount > plan.headEnd && entry.coveredCount <= plan.split &&
         entry.coveredHash === hashMessages(messages, entry.coveredCount)) {
@@ -2253,7 +2277,7 @@ async function maybeCompactMessages(req, auth, fallbackAuth, model, messages, br
       const remainder = messages.slice(entry.coveredCount, plan.split)
       const compacted = buildCompacted(plan, entry.summary, remainder)
       const newTotal = compacted.reduce((n, m) => n + messageTokens(m), 0)
-      if (newTotal < plan.total && newTotal <= hard + COMPACT_INCREMENT_MIN_TOKENS) {
+      if (newTotal < plan.total && newTotal <= hard) {
         log(`   compacted context from cache: ~${plan.total} -> ~${newTotal} tokens (${remainder.length} recent-old messages kept verbatim)`)
         // Warm the next increment in the background for the following turns.
         schedulePreCompaction(key, req, auth, fallbackAuth, model, bridge, messages, plan, summarizeFn)
