@@ -148,6 +148,30 @@ For replies, one rule: a reply may only carry calls your agent can actually run.
 
 ---
 
+## Long sessions: context defence
+
+Free models cap context at 200K tokens, and the usable input budget is
+smaller once output reserve, the tool manifest and your agent's own tools
+are counted. Instead of letting a long session 429 (or forcing your agent
+to compact early), the proxy defends the budget in order:
+
+1. **Slimming** (past ~85K estimated tokens): old tool output is elided to
+   head + tail + error lines, duplicate tool results stubbed, stale
+   reasoning stripped, old images dropped. Quasi-lossless — tool output is
+   most of an agent session's bulk, so this alone routinely halves it.
+2. **Append-only summary blocks**: past ~90K, older turns are summarized in
+   the background into structured blocks (goal / decisions / files /
+   errors / pending / exact values) plus your original instructions
+   verbatim. Blocks are never rewritten; crossing the hard budget swaps
+   them in instantly with the recent ~60K kept verbatim.
+3. **Fallbacks**: synchronous summary, then dropping oldest whole turns.
+
+The budget itself is model-aware: `limit.input`/`context`/`output` from
+the upstream catalog, minus the tool-manifest overhead, with output length
+traded for input room near the cap. Both the OpenAI and Anthropic routes
+get the same treatment.
+
+---
 ## Configuration
 
 `zen-proxy.json`, created on first run, hot-reloaded, and editable from the dashboard. Environment variables override at startup.
@@ -159,7 +183,7 @@ For replies, one rule: a reply may only carry calls your agent can actually run.
 |---|---|---|
 | `host` / `port` | `127.0.0.1` / `8787` | Bind address (restart required) |
 | `upstream` | `https://opencode.ai/inference/openai/v1` | Zen gateway base (v2; discovery stays on `/inference/v1`) |
-| `ua` / `autoUA` | `opencode/latest/2.1.4/cli` / `true` | The v2 CLI's UA format; auto-tracking skips v2-style UAs (npm only carries 1.x) |
+| `ua` / `autoUA` | `opencode/latest/2.6.4/cli` / `true` | The v2 CLI's UA format; auto-tracking follows `@opencode/cli` on npm but never outruns the captured harness version (`agent-capture.json`) — re-capture with `scripts/capture-opencode.mjs` after a CLI upgrade |
 | `clientName` / `projectHash` / `tracing` | `cli` / auto / `true` | The v2 identity headers: `x-opencode-client`, `x-opencode-project` (sha1 hex — the install directory's, or the minted pair's project for anonymous callers), `b3`/`traceparent` |
 | `injectSession` | `true` | Mint the session + project pair per caller and rotate both halves together every 30 minutes; a caller's own session/project is forwarded untouched |
 | `agentPreamble` | `""` (= auto) | `""`/`auto` → shipped harness preamble; `off`/`none` → none; other text → used verbatim |
@@ -167,7 +191,8 @@ For replies, one rule: a reply may only carry calls your agent can actually run.
 | `defaultModel` | `""` | Empty = auto-pick the first working free model |
 | `fallbackModels` | *(from [`models.json`](models.json))* | Tried in order on failure. Omit to follow the catalog; save once to pin your own list |
 | `modelAliases` | `{}` | e.g. `{"gpt-4o": "space-bunny-free"}` |
-| `responsesModels` | `["gpt-5*","gpt-6*","grok-*","muse-spark-*"]` | Models served on `/v1/responses`; patterns may end in `*` |
+| `responsesModels` | `["gpt-5*","gpt-6*","grok-*","muse-spark-*","muse-ember-*","subq-*"]` | Models served on `/v1/responses` (offline fallback; upstream `recommended_api` metadata wins when known); patterns may end in `*` |
+| `compactThresholdTokens` / `compactKeepTokens` / `compactPreThresholdTokens` / `compactSlimThresholdTokens` | `180000` / `60000` / `90000` / `85000` | Long-session context defence (below); threshold is a cap — the model's published input limit minus tool overhead usually binds first. `0` disables compaction / slimming |
 | `defaultZenKey` | `""` | Your own Zen key instead of anonymous `public`; a 429 that says the *identity's* free allowance is spent ("Free usage limit reached") retries that same attempt once under this key before walking the chain — the shared-bucket cooldown never escalates |
 | `proxyKey` | `""` | Require this from clients (`Authorization: Bearer` or `x-api-key`); also locks the dashboard and `/api/*`. It is the proxy's own secret — never sent upstream |
 | `rateLimitMax` / `rateLimitWindowMs` | `0` (off) / `60000` | Per-client rate limiting; local callers are split by user-agent family so several agents behind the same address do not share one budget |
@@ -177,7 +202,7 @@ For replies, one rule: a reply may only carry calls your agent can actually run.
 
 **Caller identity.** Upstream ties free usage to a session+project pair, not to a key: one pair reads as one CLI conversation in one project. The proxy keeps that story coherent instead of stretching a single anonymous session for everyone — each caller bucket (source IP + user-agent family, versions normalized away) gets its own pair, minted together and rotated together on a 30-minute schedule, so two agents on one machine read as two CLI conversations rather than one marathon session. A client that sends its own `x-opencode-session` / `x-opencode-project` keeps them untouched, and `projectHash` pins the project half for anonymous callers. Every forwarded request leaves one `/api/logs` line carrying the session id's head and tail and its injected/client origin, so rotation is observable. This redistributes identical total usage across more honest identities — and it deliberately stops there: caller IPs are never rotated (the free tier is per-IP; `trustForwarded` alone governs how real IPs travel), so per-IP usage accounting is left exactly as opencode counts it.
 
-`HOST` `PORT` `ZEN_URL` `ZEN_UA` `ZEN_CLIENT` `ZEN_PROJECT_HASH` `ZEN_TRACING=0` `INJECT_SESSION=0` `AUTO_UA=0` `UA_REFRESH_MS` `AGENT_TOOLS=0` `AGENT_PREAMBLE=off` `ZEN_PROXY_AGENT_TOOLS` `ZEN_PROXY_AGENT_PREAMBLE` `PROBE_AUTH` `DEFAULT_MODEL` `FALLBACK_MODELS` `MODEL_ALIASES` `RESPONSES_MODELS` `PROXY_KEY` `ZEN_KEY` `TRUST_FORWARDED=1` `TIMEOUT_MS` `CACHE_MS` `RATE_LIMIT_MAX` `RATE_LIMIT_WINDOW_MS` `AUTO_SYNC=0` `AUTO_SYNC_MS` `ZEN_PROXY_CONFIG`
+`HOST` `PORT` `ZEN_URL` `ZEN_UA` `ZEN_CLIENT` `ZEN_PROJECT_HASH` `ZEN_TRACING=0` `INJECT_SESSION=0` `AUTO_UA=0` `UA_REFRESH_MS` `AGENT_TOOLS=0` `AGENT_PREAMBLE=off` `ZEN_PROXY_AGENT_TOOLS` `ZEN_PROXY_AGENT_PREAMBLE` `PROBE_AUTH` `DEFAULT_MODEL` `FALLBACK_MODELS` `MODEL_ALIASES` `RESPONSES_MODELS` `PROXY_KEY` `ZEN_KEY` `TRUST_FORWARDED=1` `TIMEOUT_MS` `CACHE_MS` `RATE_LIMIT_MAX` `RATE_LIMIT_WINDOW_MS` `AUTO_SYNC=0` `AUTO_SYNC_MS` `COMPACT_THRESHOLD_TOKENS` `COMPACT_KEEP_TOKENS` `COMPACT_PRE_THRESHOLD_TOKENS` `COMPACT_SLIM_THRESHOLD_TOKENS` `ZEN_PROXY_CONFIG`
 
 Anonymous `public` access shares a per-IP quota that is sometimes saturated. Set `defaultZenKey`, or send `x-zen-key` per request, for steadier service.
 </details>

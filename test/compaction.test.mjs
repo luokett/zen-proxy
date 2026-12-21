@@ -52,10 +52,11 @@ test("planCompaction: never splits tool_calls from tool results", () => {
   for (const m of plan.tail) if (m.role === "tool") assert.ok(callIds.has(m.tool_call_id))
 })
 
-test("config defaults: 180K threshold, 40K keep, 120K pre-threshold", () => {
+test("config defaults: 180K cap, 60K keep, 90K pre-threshold, 85K slim", () => {
   assert.equal(config.compactThresholdTokens, 180000)
-  assert.equal(config.compactKeepTokens, 40000)
-  assert.equal(config.compactPreThresholdTokens, 120000)
+  assert.equal(config.compactKeepTokens, 60000)
+  assert.equal(config.compactPreThresholdTokens, 90000)
+  assert.equal(config.compactSlimThresholdTokens, 85000)
 })
 
 const { maybeCompactMessages, sessionFingerprint, compactCache } = await import("../zen-proxy.mjs")
@@ -86,7 +87,7 @@ test("pre-compaction warms cache in background; hard threshold hits cache withou
   assert.equal(preResult, null)
   const key = sessionFingerprint(msgs)
   await compactCache.get(key)?.pending
-  assert.ok(compactCache.get(key)?.summary?.startsWith("SUMMARY"))
+  assert.ok(compactCache.get(key)?.blocks?.[0]?.text?.startsWith("SUMMARY"))
   assert.equal(calls, 1)
   // Grow past the hard threshold: cached summary swaps in, no new summary call
   const grown = [...msgs]
@@ -136,7 +137,7 @@ test("background pre-compaction actually reaches upstream (mock) with its own se
     const key = sessionFingerprint(msgs)
     await compactCache.get(key)?.pending
     assert.equal(seen.length, 1, "background summary request should reach upstream")
-    assert.ok(compactCache.get(key)?.summary?.includes("MOCK SUMMARY"))
+    assert.ok(compactCache.get(key)?.blocks?.[0]?.text?.includes("MOCK SUMMARY"))
     // Summary must not share the caller's session identity: a concurrent
     // summary stream on the same ses_ id can abort the caller's stream.
     assert.notEqual(seen[0].session, zenHeaders(req, "Bearer public")["x-opencode-session"])
@@ -163,4 +164,117 @@ test("failing background summary cools down instead of retrying every request", 
   await maybeCompactMessages(req, "Bearer public", null, "deepseek-v4.1-flash-free", msgs, [], failing)
   await compactCache.get(key)?.pending
   assert.equal(calls, 1, "cooldown should suppress immediate retry")
+})
+
+const { slimMessages, extractVerbatim, dropOldestTurns, hashMessages, contextBudget, fitMaxOutput, modelMeta, recordModelMeta, modelFormat } = await import("../zen-proxy.mjs")
+
+test("slimMessages: elides old tool output, keeps recent verbatim, dedupes", () => {
+  const msgs = [{ role: "system", content: "sys" }]
+  const dup = "D".repeat(2000)
+  msgs.push({ role: "user", content: "go" })
+  msgs.push({ role: "assistant", content: "", tool_calls: [{ id: "a", type: "function", function: { name: "read", arguments: "{}" } }] })
+  msgs.push({ role: "tool", tool_call_id: "a", content: "H".repeat(5000) + "\nError: boom happened\n" + "M".repeat(20000) + "T".repeat(5000) })
+  msgs.push({ role: "tool", tool_call_id: "b", content: dup })
+  msgs.push({ role: "assistant", content: "thinking done", reasoning_content: "R".repeat(9000) })
+  for (let i = 0; i < 6; i++) msgs.push(big("user", 20000), big("assistant", 20000))
+  msgs.push({ role: "tool", tool_call_id: "c", content: dup })
+  msgs.push({ role: "user", content: "latest" })
+  const slim = slimMessages(msgs, 30000)
+  assert.ok(slim && slim.savedTokens > 5000, `saved ${slim?.savedTokens}`)
+  const elided = slim.messages[3].content
+  assert.ok(elided.includes("elided") && elided.includes("Error: boom happened"), "error line kept")
+  assert.ok(elided.length < 8000)
+  assert.ok(slim.messages[4].content.includes("duplicate tool output omitted"))
+  assert.equal(slim.messages[5].reasoning_content, undefined, "stale reasoning stripped")
+  assert.equal(slim.messages.at(-1).content, "latest")
+  assert.equal(slim.messages.at(-2).content, dup, "latest duplicate kept verbatim")
+})
+
+test("hashMessages: stable across slimming (protect-zone transition)", () => {
+  const msgs = [{ role: "system", content: "sys" }, { role: "user", content: "go" },
+    { role: "tool", tool_call_id: "a", content: "H".repeat(5000) + "M".repeat(20000) + "T".repeat(5000) }]
+  for (let i = 0; i < 6; i++) msgs.push(big("user", 20000), big("assistant", 20000))
+  const slim = slimMessages(msgs, 30000)
+  assert.ok(slim)
+  assert.equal(hashMessages(msgs, 3), hashMessages(slim.messages, 3))
+})
+
+test("extractVerbatim: keeps human instructions, drops injected/log noise", () => {
+  const msgs = [
+    { role: "system", content: "sys" },
+    { role: "user", content: "必须用端口 8788，不要改数据库" },
+    { role: "user", content: "<system-reminder>auto injected stuff</system-reminder>" },
+    { role: "user", content: Array.from({ length: 30 }, (_, i) => `2026-12-21 10:00:${String(i).padStart(2, "0")} log line`).join("\n") },
+    { role: "assistant", content: "ok" },
+  ]
+  const v = extractVerbatim(msgs, 1, msgs.length)
+  assert.equal(v.length, 1)
+  assert.ok(v[0].includes("8788"))
+})
+
+test("dropOldestTurns: drops whole turns, keeps tail and tool pairs", () => {
+  const msgs = [{ role: "system", content: "sys" }]
+  for (let i = 0; i < 10; i++) {
+    msgs.push(big("user", 20000))
+    msgs.push({ role: "assistant", content: "", tool_calls: [{ id: `c${i}`, type: "function", function: { name: "read", arguments: "{}" } }] })
+    msgs.push({ role: "tool", tool_call_id: `c${i}`, content: "y".repeat(20000) })
+  }
+  msgs.push({ role: "user", content: "latest" })
+  const dropped = dropOldestTurns(msgs, 1, msgs.length - 1, 30000)
+  assert.ok(dropped && dropped.length < msgs.length)
+  assert.equal(dropped.at(-1).content, "latest")
+  const callIds = new Set(dropped.flatMap((m) => (m.tool_calls ?? []).map((t) => t.id)))
+  for (const m of dropped) if (m.role === "tool") assert.ok(callIds.has(m.tool_call_id), "no orphan tool result")
+})
+
+test("contextBudget: DS inferred input, big-pickle published input, overhead deducted", () => {
+  recordModelMeta([
+    { id: "deepseek-v4.1-flash-free", recommended_api: "chat-completions", limit: { context: 200000, output: 32000 } },
+    { id: "big-pickle", recommended_api: "chat-completions", limit: { context: 200000, input: 160000, output: 32000 } },
+    { id: "muse-ember-1.1-free", recommended_api: "responses", limit: { context: 1048576, output: 270000 } },
+  ])
+  config.compactThresholdTokens = 180000
+  const ds = contextBudget("deepseek-v4.1-flash-free", 15000)
+  assert.equal(ds.input, 168000)
+  assert.equal(ds.hard, 168000 - 15000 - 8192)
+  const bp = contextBudget("big-pickle", 15000)
+  assert.equal(bp.input, 160000)
+  assert.equal(bp.hard, 160000 - 15000 - 6000)
+  assert.equal(modelFormat("muse-ember-1.1-free"), "responses", "recommended_api routing")
+  assert.equal(modelFormat("deepseek-v4.1-flash-free"), "chat")
+})
+
+test("fitMaxOutput: trades output for input room with a floor", () => {
+  assert.equal(fitMaxOutput("deepseek-v4.1-flash-free", 50000, 32000), 32000)
+  assert.equal(fitMaxOutput("deepseek-v4.1-flash-free", 175000, 32000), 200000 - 175000 - 8192)
+  assert.equal(fitMaxOutput("deepseek-v4.1-flash-free", 195000, 32000), 8192, "floor")
+  assert.equal(fitMaxOutput("deepseek-v4.1-flash-free", 195000, 32000, "required"), 12288)
+})
+
+test("append-only blocks: increment adds a block, old block text unchanged", async () => {
+  config.compactThresholdTokens = 40000
+  config.compactPreThresholdTokens = 20000
+  config.compactKeepTokens = 6000
+  config.compactSlimThresholdTokens = 0
+  compactCache.clear()
+  let n = 0
+  const fake = async (req, auth, fb, model, bridge, segment, prior) => `BLOCK${++n}(${segment.length})`
+  const req = { headers: {}, socket: { remoteAddress: "127.0.0.1" } }
+  const msgs = [{ role: "system", content: "sys3" }, { role: "user", content: "必须保留这条指令" }]
+  for (let i = 0; i < 3; i++) msgs.push(big("user", 20000), big("assistant", 20000))
+  await maybeCompactMessages(req, "Bearer public", null, "deepseek-v4.1-flash-free", msgs, [], fake)
+  const key = sessionFingerprint(msgs)
+  await compactCache.get(key)?.pending
+  const first = compactCache.get(key)?.blocks?.[0]?.text
+  assert.ok(first?.startsWith("BLOCK1"))
+  const grown = [...msgs]
+  for (let i = 0; i < 4; i++) grown.push(big("user", 20000), big("assistant", 20000))
+  grown.push({ role: "user", content: "latest question" })
+  const compacted = await maybeCompactMessages(req, "Bearer public", null, "deepseek-v4.1-flash-free", grown, [], fake)
+  await compactCache.get(key)?.pending
+  const entry = compactCache.get(key)
+  assert.ok(entry.blocks.length >= 2, `blocks=${entry.blocks.length}`)
+  assert.equal(entry.blocks[0].text, first, "old block not rewritten")
+  assert.ok(compacted.some((m) => typeof m.content === "string" && m.content.includes("必须保留这条指令")), "verbatim rides along")
+  config.compactSlimThresholdTokens = 85000
 })

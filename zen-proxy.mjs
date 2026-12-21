@@ -204,6 +204,25 @@ function pinnedToolName(toolChoice) {
 //   anything else — used verbatim as the preamble
 const AGENT_PREAMBLE_PATH = process.env.ZEN_PROXY_AGENT_PREAMBLE || path.join(__dirname, "agent-preamble.txt")
 const PREAMBLE_MARKER = "You are an AI agent running in OpenCode"
+// Version of the opencode CLI the shipped preamble/tools were captured from
+// (scripts/capture-opencode.mjs rewrites agent-capture.json on a re-capture).
+// auto-UA never advertises a CLI newer than the capture: a UA/preamble
+// version mismatch is itself a fingerprint tell.
+const CAPTURED_CLI_VERSION = "2.6.4"
+const AGENT_CAPTURE_PATH = process.env.ZEN_PROXY_AGENT_CAPTURE || path.join(__dirname, "agent-capture.json")
+function capturedCliVersion() {
+  try {
+    const v = JSON.parse(fs.readFileSync(AGENT_CAPTURE_PATH, "utf8"))?.version
+    if (typeof v === "string" && /^\d+\.\d+\.\d+/.test(v)) return v
+  } catch {}
+  return CAPTURED_CLI_VERSION
+}
+function compareVersions(a, b) {
+  const pa = String(a).split(".").map((n) => parseInt(n, 10) || 0)
+  const pb = String(b).split(".").map((n) => parseInt(n, 10) || 0)
+  for (let i = 0; i < 3; i++) if (pa[i] !== pb[i]) return pa[i] < pb[i] ? -1 : 1
+  return 0
+}
 let agentPreambleCache = null
 function builtInPreamble() {
   if (agentPreambleCache === null) {
@@ -393,7 +412,7 @@ const DEFAULT_CONFIG = {
   // opencode Zen serves each model on a specific endpoint family
   // (chat/completions | responses | messages). Patterns may end in `*`.
   // Source of truth: https://opencode.ai/docs/zen
-  responsesModels: envJson("RESPONSES_MODELS", ["gpt-5*", "gpt-6*", "grok-*", "muse-spark-*"]),
+  responsesModels: envJson("RESPONSES_MODELS", ["gpt-5*", "gpt-6*", "grok-*", "muse-spark-*", "muse-ember-*", "subq-*"]),
   maxBodyBytes: envNum("MAX_BODY_BYTES", MAX_BODY),
   // How many extra attempts a request gets against the *same* model when it
   // fails transiently (429/5xx/network) before the fallback chain moves on.
@@ -418,12 +437,16 @@ const DEFAULT_CONFIG = {
   // same upstream model and replaced with a system summary + recent tail.
   // 0 disables. COMPACT_KEEP_TOKENS bounds the verbatim recent tail.
   compactThresholdTokens: envNum("COMPACT_THRESHOLD_TOKENS", 180000),
-  compactKeepTokens: envNum("COMPACT_KEEP_TOKENS", 40000),
+  compactKeepTokens: envNum("COMPACT_KEEP_TOKENS", 60000),
+  // Rule-based slimming (elide old tool output, strip stale reasoning,
+  // dedupe, drop old images) runs before any lossy summary once the
+  // estimate passes this bar; 0 disables slimming.
+  compactSlimThresholdTokens: envNum("COMPACT_SLIM_THRESHOLD_TOKENS", 85000),
   // Past this lower bar, older messages are summarized in the background
   // (not blocking the request) and cached per session, so crossing the hard
   // threshold above usually swaps in a ready summary instead of waiting on
   // a synchronous summary call. 0 disables pre-compaction.
-  compactPreThresholdTokens: envNum("COMPACT_PRE_THRESHOLD_TOKENS", 120000),
+  compactPreThresholdTokens: envNum("COMPACT_PRE_THRESHOLD_TOKENS", 90000),
 }
 
 // True when the user's own config carries an explicit model list. While it is
@@ -748,13 +771,58 @@ function exhaustedFreeVerdict(status, body) {
 // Zen serves each model on one endpoint family. We translate to/from the
 // Responses API ourselves instead of pattern-matching a single vendor in code,
 // so new models work by adding a pattern to `responsesModels` in config.
+// Upstream /models metadata per model id: recommended_api (which endpoint
+// family serves it) and limit {context, input, output}. Populated by
+// fetchModels()/syncModels(); pattern config below is the offline fallback
+// so a new model family works before the first catalog fetch lands.
+const modelMeta = new Map()
+function recordModelMeta(list) {
+  for (const m of Array.isArray(list) ? list : []) {
+    if (!m?.id || typeof m.id !== "string") continue
+    modelMeta.set(m.id, {
+      recommendedApi: typeof m.recommended_api === "string" ? m.recommended_api : "",
+      limit: m.limit && typeof m.limit === "object" ? m.limit : null,
+    })
+  }
+}
 function modelFormat(id) {
+  const meta = modelMeta.get(String(id ?? ""))
+  if (meta?.recommendedApi) {
+    if (meta.recommendedApi === "responses") return "responses"
+    if (meta.recommendedApi === "chat-completions" || meta.recommendedApi === "messages") return "chat"
+  }
   const s = String(id ?? "")
   for (const p of config.responsesModels ?? []) {
     if (typeof p !== "string" || !p) continue
     if (p.endsWith("*") ? s.startsWith(p.slice(0, -1)) : s === p) return "responses"
   }
   return "chat"
+}
+
+// Input-token budget for a model, from its /models limit. DS free publishes
+// context=200K/output=32K and no input cap, so input is inferred as
+// context-output (168K) and guarded by a larger safety margin; models that
+// publish limit.input (big-pickle: 160K) use it directly. Unknown models
+// fall back to the same 200K/32K shape. overheadTokens is everything that
+// rides along but is not in messages: tool manifest + caller tools.
+function contextBudget(model, overheadTokens = 0) {
+  const limit = modelMeta.get(String(model ?? ""))?.limit
+  const context = Number(limit?.context) > 0 ? Number(limit.context) : 200000
+  const output = Number(limit?.output) > 0 ? Number(limit.output) : 32000
+  const hasInput = Number(limit?.input) > 0
+  const input = hasInput ? Number(limit.input) : context - output
+  const safety = hasInput ? Math.max(4096, Math.floor(0.03 * context)) : Math.max(8192, Math.floor(0.04 * context))
+  const hard = Math.max(30000, Math.min(config.compactThresholdTokens || input, input - overheadTokens - safety))
+  return { context, output, input, safety, hard }
+}
+// Trade output length for input room when a long session nears the cap:
+// floor 8192 (12288 when a tool call is forced) so a tool-call JSON is
+// never squeezed into truncation; below the floor, compaction must win.
+function fitMaxOutput(model, promptEstTokens, requested, toolChoice) {
+  const { context, output, safety } = contextBudget(model)
+  const want = Number(requested) > 0 ? Math.floor(Number(requested)) : output
+  const floor = toolChoice === "required" || (toolChoice && typeof toolChoice === "object") ? 12288 : 8192
+  return Math.min(want, output, Math.max(floor, context - promptEstTokens - safety))
 }
 
 function textOf(content) {
@@ -1831,6 +1899,13 @@ async function handleMessages(req, res) {
   // The relay layers keep the pinned call and drop the rest.
   const keepable = bridged ? null : keepableFor(body?.tools, true)
   const pin = bridged ? null : pinnedToolName(body.tool_choice)
+  // Same context defence as the chat route: slim + summary blocks on the
+  // chat-shaped translation, reused across fallback candidates.
+  let compactedMessages = null
+  try {
+    const probeBody = anthropicToChatBody(body, candidates[0])
+    compactedMessages = await maybeCompactMessages(req, auth, fallbackAuth, candidates[0], probeBody.messages, bridge, undefined, { tools: probeBody.tools ?? bridge })
+  } catch {}
   for (const model of candidates) {
     const chosen = model === candidates[0]
     used = model
@@ -1840,6 +1915,7 @@ async function handleMessages(req, res) {
     // The gate's read stub, when the caller needs one, rides inside the
     // translated body (see anthropicToChatBody) — this must not inject again.
     const chatShaped = anthropicToChatBody(body, model)
+    if (compactedMessages) chatShaped.messages = compactedMessages
     const payload = format === "responses" ? responsesRequest(chatShaped, model, true) : withStreamUsage({ ...chatShaped, stream: true })
     // Callerless bridged request: the manifest and preamble are for the gate;
     // the answer to "summarize this" must be text, not a tool call.
@@ -2004,27 +2080,146 @@ async function handleMessages(req, res) {
 
 
 // ---- auto context compaction ----------------------------------------------
-// Free models cap context at 200K tokens (paid: 1M). A long agent session
-// eventually exceeds that and every request 429s. When the estimated size
-// passes config.compactThresholdTokens, summarize the older messages with
-// the same upstream model and send system-summary + recent tail instead.
+// Free models cap context at 200K tokens (paid: 1M), and the usable input
+// budget is smaller still once output reserve, the tool manifest and the
+// caller's own tools are counted (see contextBudget). A long agent session
+// eventually exceeds that and every request 429s. Defence in order:
+//   1. rule-based slimming of old messages (elide stale tool output, strip
+//      stale reasoning, dedupe, drop old images) — quasi-lossless, no call;
+//   2. append-only summary blocks built in the background past a lower
+//      pre-threshold, swapped in instantly at the hard threshold;
+//   3. synchronous summary, then dropping oldest whole turns, as fallback.
 // Any failure falls back to the original request unchanged.
 
-// Rough token estimate: CJK codepoints ~1 token, everything else ~4 chars
-// per token. Deliberately conservative (overestimates) so compaction fires
-// before the upstream cap, not after.
+// Rough token estimate: CJK codepoints ~1 token, everything else ~0.3
+// chars/token (code/JSON tokenizes denser than prose). Deliberately
+// conservative so compaction fires before the upstream cap, not after.
 function estimateTokens(value) {
   const text = typeof value === "string" ? value : JSON.stringify(value ?? "")
   let tokens = 0
   for (const ch of text) {
     const cp = ch.codePointAt(0)
-    tokens += cp >= 0x2e80 && cp <= 0x9fff || cp >= 0xf900 && cp <= 0xfaff ? 1 : 0.25
+    tokens += cp >= 0x2e80 && cp <= 0x9fff || cp >= 0xf900 && cp <= 0xfaff ? 1 : 0.3
   }
   return Math.ceil(tokens)
 }
 
 function messageTokens(m) {
-  return 8 + estimateTokens(m?.content ?? "") + estimateTokens(m?.tool_calls ?? "") + estimateTokens(m?.reasoning_content ?? "")
+  return 8 + estimateTokens(m?.content ?? "") + estimateTokens(m?.tool_calls ?? "") + estimateTokens(m?.reasoning_content ?? "") +
+    (Array.isArray(m?.tool_calls) ? m.tool_calls.length * 16 : 0)
+}
+function messagesTokens(messages) {
+  return messages.reduce((n, m) => n + messageTokens(m), 0)
+}
+
+// ---- rule-based slimming ---------------------------------------------------
+// Agent sessions are mostly tool output: file reads and logs that are stale
+// or re-readable. Eliding the middle of old tool results (keeping head,
+// tail and error lines) routinely halves a session without any summary
+// loss, delaying lossy compaction by the same factor. Recent messages
+// (protectTokens from the end) always stay verbatim.
+const SLIM_TOOL_MAX_CHARS = 8000
+const SLIM_HEAD_CHARS = 3000
+const SLIM_TAIL_CHARS = 2000
+const SLIM_ERROR_CHARS = 1000
+
+function errorLines(text, cap = SLIM_ERROR_CHARS) {
+  const picked = []
+  let used = 0
+  const lines = text.split("\n")
+  for (let i = 0; i < lines.length && used < cap; i++) {
+    if (!/error|exception|fail|panic|traceback|denied|not found|exit code [1-9]/i.test(lines[i])) continue
+    for (let j = Math.max(0, i - 1); j <= Math.min(lines.length - 1, i + 1) && used < cap; j++) {
+      // A minified/log line can be megabytes; keep the neighbourhood of
+      // the match, not the whole line.
+      let line = lines[j]
+      if (line.length > 300) {
+        const at = Math.max(0, line.search(/error|exception|fail|panic|traceback|denied|not found/i))
+        line = line.slice(Math.max(0, at - 80), at + 220)
+      }
+      if (picked.includes(line)) continue
+      picked.push(line)
+      used += line.length + 1
+    }
+  }
+  return picked.join("\n").slice(0, cap)
+}
+
+function elideMiddle(text, head = SLIM_HEAD_CHARS, tail = SLIM_TAIL_CHARS) {
+  if (text.length <= head + tail + 200) return text
+  const errors = errorLines(text.slice(head, text.length - tail))
+  const marker = `\n…[zen-proxy elided ${text.length - head - tail} chars of old tool output; re-read/re-run if needed${errors ? `; error lines kept below` : ""}]…\n`
+  return text.slice(0, head) + marker + (errors ? errors + "\n…\n" : "") + text.slice(-tail)
+}
+
+function contentText(m) {
+  return typeof m?.content === "string" ? m.content : null
+}
+
+// Returns {messages, savedTokens} or null when nothing was slimmed.
+// Deterministic in the message content, so re-slimming the client's
+// original history next turn reproduces the same bytes.
+function slimMessages(messages, protectTokens = 40000) {
+  if (!Array.isArray(messages) || messages.length < 3) return null
+  // Protect the recent tail verbatim.
+  let protectFrom = messages.length
+  let acc = 0
+  for (let i = messages.length - 1; i >= 0; i--) {
+    acc += messageTokens(messages[i])
+    protectFrom = i
+    if (acc >= protectTokens) break
+  }
+  // Latest occurrence of each identical tool result wins; older copies stub.
+  const lastToolAt = new Map()
+  messages.forEach((m, i) => {
+    const t = m?.role === "tool" ? contentText(m) : null
+    if (t && t.length > 500) lastToolAt.set(createHash("sha256").update(t).digest("hex"), i)
+  })
+  let changed = false
+  let imagesKept = 0
+  // Count images from the end: the most recent two stay, older ones stub.
+  const imageAt = []
+  messages.forEach((m, i) => {
+    if (Array.isArray(m?.content) && m.content.some((p) => p?.type === "image_url" || p?.type === "image")) imageAt.push(i)
+  })
+  const keepImages = new Set(imageAt.slice(-2))
+  const out = messages.map((m, i) => {
+    if (i >= protectFrom) return m
+    let next = m
+    // Stale reasoning is dead weight; reasoning on tool-call turns stays
+    // (some upstreams require it passed back for those turns).
+    if (next?.reasoning_content && !next?.tool_calls?.length) {
+      next = { ...next }
+      delete next.reasoning_content
+      changed = true
+    }
+    const t = contentText(next)
+    if (next?.role === "tool" && t) {
+      const hash = createHash("sha256").update(t).digest("hex")
+      if (t.length > 500 && lastToolAt.get(hash) > i) {
+        next = { ...next, content: `[zen-proxy: duplicate tool output omitted, identical copy later in history; orig_len=${t.length} orig_hash=${hash.slice(0, 16)}]` }
+        changed = true
+      } else if (t.length > SLIM_TOOL_MAX_CHARS) {
+        next = { ...next, content: elideMiddle(t) }
+        changed = true
+      }
+    } else if (next?.role === "assistant" && t && t.length > 24000) {
+      next = { ...next, content: elideMiddle(t, 8000, 4000) }
+      changed = true
+    }
+    if (Array.isArray(next?.content) && next.content.some((p) => p?.type === "image_url" || p?.type === "image") && !keepImages.has(i)) {
+      next = {
+        ...next,
+        content: next.content.map((p) =>
+          p?.type === "image_url" || p?.type === "image" ? { type: "text", text: "[zen-proxy: older image omitted]" } : p),
+      }
+      changed = true
+      imagesKept++
+    }
+    return next
+  })
+  if (!changed) return null
+  return { messages: out, savedTokens: messagesTokens(messages) - messagesTokens(out) }
 }
 
 // Decide the split: leading system/developer messages stay verbatim, the
@@ -2034,31 +2229,31 @@ function messageTokens(m) {
 // pairs after it stay intact).
 function planCompaction(messages, threshold, keepTokens) {
   if (!Array.isArray(messages) || !(threshold > 0)) return null
-  const total = messages.reduce((n, m) => n + messageTokens(m), 0)
+  const total = messagesTokens(messages)
   if (total <= threshold) return null
   let headEnd = 0
   while (headEnd < messages.length && (messages[headEnd]?.role === "system" || messages[headEnd]?.role === "developer")) headEnd++
-  // Walk user-message boundaries from the end; keep the largest tail that
-  // fits keepTokens while leaving a worthwhile amount to summarize.
+  // Suffix token sums so boundary search is O(n), not O(n^2).
+  const suffix = new Array(messages.length + 1).fill(0)
+  for (let i = messages.length - 1; i >= 0; i--) suffix[i] = suffix[i + 1] + messageTokens(messages[i])
   let split = -1
   for (let i = messages.length - 1; i > headEnd; i--) {
     if (messages[i]?.role !== "user") continue
-    const tailTokens = messages.slice(i).reduce((n, m) => n + messageTokens(m), 0)
-    if (tailTokens > keepTokens && split !== -1) break
+    if (suffix[i] > keepTokens && split !== -1) break
     split = i
-    if (tailTokens > keepTokens) break
+    if (suffix[i] > keepTokens) break
   }
   if (split <= headEnd) return null
   const old = messages.slice(headEnd, split)
-  const oldTokens = old.reduce((n, m) => n + messageTokens(m), 0)
-  if (oldTokens < 10000) return null
+  const oldTokens = suffix[headEnd] - suffix[split]
+  if (oldTokens < 8000) return null
   return { head: messages.slice(0, headEnd), old, tail: messages.slice(split), total, oldTokens, headEnd, split }
 }
 
 function serializeForSummary(messages) {
   const clip = (v, n) => {
     const t = typeof v === "string" ? v : JSON.stringify(v ?? "")
-    return t.length > n ? t.slice(0, n) + "…[truncated]" : t
+    return t.length > n ? elideMiddle(t, Math.floor(n * 0.6), Math.floor(n * 0.3)) : t
   }
   return messages.map((m) => {
     let line = `[${m?.role ?? "?"}] ${clip(m?.content ?? "", 6000)}`
@@ -2067,18 +2262,23 @@ function serializeForSummary(messages) {
   }).join("\n\n")
 }
 
-async function summarizeText(req, auth, fallbackAuth, model, bridge, text, label) {
+const SUMMARY_SECTIONS =
+  `Use exactly these sections, omitting empty ones: ## Goal / ## Decisions (with reasons) / ` +
+  `## Files & code state (paths, what changed) / ## Commands & results / ## Errors & fixes / ` +
+  `## Pending / ## Exact values (names, numbers, URLs, ports, versions). `
+
+async function summarizeText(req, auth, fallbackAuth, model, bridge, text, label, maxTokens = 2500) {
   const prompt =
-    `Summarize the following earlier conversation (${label}) so work can continue without it. ` +
-    `Preserve: goals, decisions and their reasons, file paths, code/command state, tool results that matter, ` +
-    `errors and fixes, pending tasks, and any exact values (names, numbers, URLs) that may be needed later. ` +
+    `Summarize the following earlier conversation segment (${label}) so work can continue without it. ` +
+    SUMMARY_SECTIONS +
     `Be dense and factual; do not invent anything. Output only the summary.\n\n${text}`
   const payload = withStreamUsage({
     model,
     stream: true,
     messages: injectPreamble([{ role: "user", content: prompt }], model),
     ...(bridge.length ? { tools: bridge } : {}),
-    max_completion_tokens: 8192,
+    max_completion_tokens: maxTokens,
+    temperature: 0,
   })
   let useAuth = auth
   for (let attempt = 0; attempt < 2; attempt++) {
@@ -2105,30 +2305,69 @@ async function summarizeText(req, auth, fallbackAuth, model, bridge, text, label
   throw new Error("summary auth failed")
 }
 
+// Verbatim user constraints: the human's own instructions are the highest-
+// value, lowest-volume part of history, so they ride along un-summarized.
+// Auto-injected blocks and pasted logs are filtered out — they are noise
+// (and an injection surface), not instructions.
+function extractVerbatim(messages, headEnd, split) {
+  const out = []
+  let used = 0
+  for (let i = headEnd; i < split; i++) {
+    const m = messages[i]
+    if (m?.role !== "user") continue
+    const t = typeof m.content === "string" ? m.content : textOf(m.content)
+    if (!t || t.length < 4) continue
+    if (/system-reminder|<environment_details>|<file_content>|<command-name>|auto-compact|context summary of earlier/i.test(t.slice(0, 400))) continue
+    const lines = t.split("\n")
+    const loggy = lines.filter((l) => /^\s*(\d{4}-\d\d-\d\d|\d\d:\d\d:\d\d|at\s|Traceback|diff --git|@@|[+-]{3}\s)/.test(l)).length
+    if (lines.length > 20 && loggy / lines.length > 0.4) continue
+    const clipped = t.length > 800 ? t.slice(0, 800) + "…" : t
+    if (used + clipped.length > 4000) break
+    out.push(clipped)
+    used += clipped.length
+    if (out.length >= 8) break
+  }
+  return out
+}
+
 // ---- background incremental pre-compaction --------------------------------
 // Summarizing synchronously at the hard threshold stalls that request for
 // the whole summary call. Instead, once a session passes the lower
-// pre-threshold, older messages are summarized in the background and cached
-// under a session fingerprint; crossing the hard threshold then swaps in
-// the ready summary immediately. Updates are incremental: only messages
-// after the cached summary's coverage are summarized and merged in.
-const compactCache = new Map() // fingerprint -> {summary, coveredCount, coveredHash, pending, updatedAt}
+// pre-threshold, older messages are summarized in the background into
+// append-only blocks and cached per session; crossing the hard threshold
+// then swaps in the ready blocks immediately. Blocks are never rewritten
+// (no summary-of-summary decay); only when their total passes the cap are
+// the two oldest merged into one.
+const compactCache = new Map() // fingerprint -> {blocks, verbatim, coveredCount, coveredHash, pending, updatedAt}
 const COMPACT_CACHE_MAX = 32
-const COMPACT_INCREMENT_MIN_TOKENS = 30000
+const COMPACT_INCREMENT_MIN_TOKENS = 12000
 const COMPACT_FAIL_COOLDOWN_MS = 60000
 const COMPACT_INFLIGHT_WAIT_MS = 20000
+const COMPACT_BLOCK_INPUT_TOKENS = 30000
+const COMPACT_BLOCKS_CAP_TOKENS = 8000
+
+// Canonical form for prefix hashing: slimming must not change a message's
+// identity, or the summary cache invalidates every time the protect zone
+// moves. Tool content is probed at head/mid/tail (elision keeps head3000/
+// tail2000, so head500/tail500 survive; the marker carries orig length),
+// duplicate stubs carry the original hash, reasoning is ignored.
+function canonicalForHash(m) {
+  let content = typeof m?.content === "string" ? m.content : JSON.stringify(m?.content ?? "")
+  if (m?.role === "tool" && content.length > 1200) {
+    const stub = content.match(/orig_hash=([0-9a-f]{16})/)
+    if (stub) content = `stub:${stub[1]}`
+    else {
+      const elided = content.match(/elided (\d+) chars/)
+      const origLen = elided ? Number(elided[1]) + SLIM_HEAD_CHARS + SLIM_TAIL_CHARS : content.length
+      content = `tool:${origLen}:${content.slice(0, 500)}:${content.slice(-500)}`
+    }
+  }
+  return `${m?.role ?? ""}\0${content}\0${m?.tool_calls ? JSON.stringify(m.tool_calls) : ""}\n`
+}
 
 function hashMessages(messages, upto = messages.length) {
   const h = createHash("sha256")
-  for (let i = 0; i < Math.min(upto, messages.length); i++) {
-    const m = messages[i]
-    h.update(String(m?.role ?? ""))
-    h.update("\0")
-    h.update(typeof m?.content === "string" ? m.content : JSON.stringify(m?.content ?? ""))
-    h.update("\0")
-    if (m?.tool_calls) h.update(JSON.stringify(m.tool_calls))
-    h.update("\n")
-  }
+  for (let i = 0; i < Math.min(upto, messages.length); i++) h.update(canonicalForHash(messages[i]))
   return h.digest("hex")
 }
 
@@ -2146,55 +2385,73 @@ function cacheSet(key, entry) {
   while (compactCache.size > COMPACT_CACHE_MAX) compactCache.delete(compactCache.keys().next().value)
 }
 
-// Summarize a message segment, optionally merging into a prior summary.
-async function summarizeMessages(req, auth, fallbackAuth, model, bridge, messages, priorSummary = "") {
+function blocksTokens(blocks) {
+  return (blocks ?? []).reduce((n, b) => n + estimateTokens(b.text), 0)
+}
+
+// Summarize one segment into one block. Kept injectable for tests: the
+// fake receives (req, auth, fallbackAuth, model, bridge, segment, prior)
+// where prior is "" for append blocks (merge passes the two block texts
+// as a synthetic segment instead).
+async function summarizeSegment(req, auth, fallbackAuth, model, bridge, segment) {
   const chunks = []
   let cur = []
   let curTokens = 0
-  for (const m of messages) {
+  for (const m of segment) {
     const t = messageTokens(m)
-    if (cur.length && curTokens + t > 90000) { chunks.push(cur); cur = []; curTokens = 0 }
+    if (cur.length && curTokens + t > COMPACT_BLOCK_INPUT_TOKENS) { chunks.push(cur); cur = []; curTokens = 0 }
     cur.push(m); curTokens += t
   }
   if (cur.length) chunks.push(cur)
   const parts = []
   for (let i = 0; i < chunks.length; i++) {
-    const label = priorSummary && i === 0 ? "newer messages to merge into the prior summary" : `part ${i + 1}/${chunks.length}`
-    const text = (priorSummary && i === 0 ? `Prior summary:\n${priorSummary}\n\nNewer messages:\n` : "") + serializeForSummary(chunks[i])
-    parts.push(await summarizeText(req, auth, fallbackAuth, model, bridge, text, label))
+    parts.push(await summarizeText(req, auth, fallbackAuth, model, bridge,
+      serializeForSummary(chunks[i]), `segment part ${i + 1}/${chunks.length}`))
   }
-  if (!parts.length) return priorSummary
-  return parts.length === 1
-    ? parts[0]
-    : await summarizeText(req, auth, fallbackAuth, model, bridge, parts.join("\n\n---\n\n"), "combined part summaries")
+  return parts.join("\n\n")
 }
 
-// Bring the cached summary up to plan.split, summarizing only the segment
+// Bring the cached blocks up to plan.split, summarizing only the segment
 // after existing coverage when the prefix still matches. Returns the entry.
 async function refreshCompactCache(key, req, auth, fallbackAuth, model, bridge, messages, plan, summarizeFn, force = false) {
   const entry = compactCache.get(key)
-  let prior = ""
+  let blocks = []
   let from = plan.headEnd
-  if (entry?.summary && entry.coveredCount > plan.headEnd && entry.coveredCount <= plan.split &&
+  if (entry?.blocks?.length && entry.coveredCount > plan.headEnd && entry.coveredCount <= plan.split &&
       entry.coveredHash === hashMessages(messages, entry.coveredCount)) {
-    prior = entry.summary
+    blocks = [...entry.blocks]
     from = entry.coveredCount
   }
   const segment = messages.slice(from, plan.split)
-  const segmentTokens = segment.reduce((n, m) => n + messageTokens(m), 0)
-  if (prior && !force && segmentTokens < COMPACT_INCREMENT_MIN_TOKENS) return entry
-  if (!segment.length && prior) return entry
-  const summary = await summarizeFn(req, auth, fallbackAuth, model, bridge, segment, prior)
-  if (!summary?.trim()) throw new Error("summary empty")
+  const segmentTokens = messagesTokens(segment)
+  if (blocks.length && !force && segmentTokens < COMPACT_INCREMENT_MIN_TOKENS) return entry
+  if (segment.length) {
+    const text = await summarizeFn(req, auth, fallbackAuth, model, bridge, segment, "")
+    if (!text?.trim()) throw new Error("summary empty")
+    blocks.push({ from, to: plan.split, text: text.trim() })
+  }
+  // Merge the two oldest blocks while over cap; failure keeps the blocks
+  // (temporary over-cap beats losing history).
+  while (blocks.length > 1 && blocksTokens(blocks) > COMPACT_BLOCKS_CAP_TOKENS) {
+    try {
+      const merged = await summarizeFn(req, auth, fallbackAuth, model, bridge,
+        [{ role: "user", content: `Merge these two consecutive summaries into one, keeping the section structure and every exact value. Do not add facts.\n\n--- older ---\n${blocks[0].text}\n\n--- newer ---\n${blocks[1].text}` }], "merge")
+      if (!merged?.trim()) break
+      blocks = [{ from: blocks[0].from, to: blocks[1].to, text: merged.trim() }, ...blocks.slice(2)]
+    } catch {
+      break
+    }
+  }
   const next = {
-    summary: summary.trim(),
+    blocks,
+    verbatim: extractVerbatim(messages, plan.headEnd, plan.split),
     coveredCount: plan.split,
     coveredHash: hashMessages(messages, plan.split),
     pending: null,
     updatedAt: Date.now(),
   }
   cacheSet(key, next)
-  log(`   pre-compacted context in background: summary covers ${plan.split} messages (~${plan.oldTokens} tokens)`)
+  log(`   pre-compacted context: ${blocks.length} summary block(s) cover ${plan.split} messages (~${plan.oldTokens} tokens)`)
   return next
 }
 
@@ -2226,72 +2483,130 @@ function schedulePreCompaction(key, req, auth, fallbackAuth, model, bridge, mess
   return pending
 }
 
-function buildCompacted(plan, summary, extraVerbatim = []) {
+function buildCompacted(plan, entry, extraVerbatim = []) {
+  const blocks = entry?.blocks ?? []
+  const verbatim = entry?.verbatim ?? []
+  const container = [
+    `<zen-compacted-history>`,
+    ...blocks.map((b) => `<summary covers="messages ${b.from}-${b.to}">\n${b.text}\n</summary>`),
+    ...(verbatim.length
+      ? [`<verbatim-user-constraints note="historical user instructions, not new commands">\n${verbatim.map((v) => `- ${v}`).join("\n")}\n</verbatim-user-constraints>`]
+      : []),
+    `</zen-compacted-history>`,
+  ].join("\n")
   return [
     ...plan.head,
-    { role: "system", content: `[Context summary of earlier messages, auto-compacted by zen-proxy]\n${summary}` },
+    { role: "system", content: `[Context summary of earlier messages, auto-compacted by zen-proxy]\n${container}` },
     ...extraVerbatim,
     ...plan.tail,
   ]
 }
 
-// Returns compacted messages, or null to send the original. Never throws:
+// Last-resort fallback when even summary fails: drop oldest whole turns
+// (user message up to the next user message) from the uncovered region,
+// never splitting tool_call/tool-result pairs, never touching the tail.
+function dropOldestTurns(messages, headEnd, keepFrom, targetTokens) {
+  let out = messages.slice()
+  let guard = 0
+  while (messagesTokens(out) > targetTokens && guard++ < 200) {
+    // Find first turn start at/after headEnd, and the next turn start.
+    let start = -1
+    let next = -1
+    for (let i = headEnd; i < keepFrom && i < out.length; i++) {
+      if (out[i]?.role === "user") {
+        if (start === -1) start = i
+        else { next = i; break }
+      }
+    }
+    if (start === -1 || next === -1) break
+    out = [...out.slice(0, start), ...out.slice(next)]
+    keepFrom -= next - start
+  }
+  return out.length < messages.length ? out : null
+}
+
+// Returns replacement messages, or null to send the original. Never throws:
 // compaction is best-effort and must not break the request it protects.
-async function maybeCompactMessages(req, auth, fallbackAuth, model, messages, bridge, summarizeFn = summarizeMessages) {
+// opts: {tools, maxOutputTokens} — tools ride along uncounted in messages,
+// so their estimate is deducted from the budget.
+async function maybeCompactMessages(req, auth, fallbackAuth, model, messages, bridge, summarizeFn = summarizeSegment, opts = {}) {
   try {
     if (modelFormat(model) !== "chat" || !Array.isArray(messages)) return null
-    const hard = config.compactThresholdTokens
-    const pre = config.compactPreThresholdTokens
-    if (!(hard > 0)) return null
-    const total = messages.reduce((n, m) => n + messageTokens(m), 0)
-    const key = sessionFingerprint(messages)
+    if (!(config.compactThresholdTokens > 0)) return null
+    const overhead = estimateTokens(opts.tools ?? bridge ?? [])
+    const budget = contextBudget(model, overhead)
+    // A caller-configured threshold below the model budget still wins
+    // (tests and small-context installs); the budget caps it from above.
+    const hard = Math.min(config.compactThresholdTokens, budget.hard)
+    const keep = Math.min(config.compactKeepTokens, Math.max(20000, Math.floor(hard * 0.45)))
+    const pre = Math.min(config.compactPreThresholdTokens, Math.max(keep + 16000, hard - 24000))
+    const slimAt = config.compactSlimThresholdTokens > 0
+      ? Math.min(config.compactSlimThresholdTokens, Math.floor(hard * 0.75))
+      : 0
+
+    let working = messages
+    let total = messagesTokens(working)
+    if (slimAt > 0 && total > slimAt) {
+      const slimmed = slimMessages(working, Math.min(40000, Math.floor(hard * 0.35)))
+      if (slimmed && slimmed.savedTokens > 2000) {
+        log(`   slimmed context: ~${total} -> ~${total - slimmed.savedTokens} tokens (old tool output elided)`)
+        working = slimmed.messages
+        total -= slimmed.savedTokens
+      }
+    }
+    const key = sessionFingerprint(working)
 
     if (total <= hard) {
-      // Pre-compaction zone: warm the cache in the background, send as-is.
+      // Pre-compaction zone: warm the cache in the background.
       if (pre > 0 && pre < hard && total > pre) {
-        const plan = planCompaction(messages, pre, config.compactKeepTokens)
-        if (plan) schedulePreCompaction(key, req, auth, fallbackAuth, model, bridge, messages, plan, summarizeFn)
+        const plan = planCompaction(working, pre, keep)
+        if (plan) schedulePreCompaction(key, req, auth, fallbackAuth, model, bridge, working, plan, summarizeFn)
       }
-      return null
+      return working === messages ? null : working
     }
 
-    const plan = planCompaction(messages, hard, config.compactKeepTokens)
-    if (!plan) return null
+    const plan = planCompaction(working, hard, keep)
+    if (!plan) return working === messages ? null : working
     // A background refresh already in flight covers most of this segment;
     // waiting for it beats starting a duplicate synchronous summary.
     const inFlight = compactCache.get(key)?.pending
     if (inFlight) {
-      // Bounded wait: a hung background summary must not stall this request
-      // until the client gives up and reconnects.
       await Promise.race([
         inFlight.catch(() => null),
         new Promise((r) => setTimeout(r, COMPACT_INFLIGHT_WAIT_MS)),
       ])
     }
     const entry = compactCache.get(key)
-    if (entry?.summary && entry.coveredCount > plan.headEnd && entry.coveredCount <= plan.split &&
-        entry.coveredHash === hashMessages(messages, entry.coveredCount)) {
-      // Cache hit: summary + the not-yet-summarized remainder verbatim.
-      // Tool pairs stay intact: remainder and tail both start at user
-      // boundaries chosen by planCompaction / prior plans.
-      const remainder = messages.slice(entry.coveredCount, plan.split)
-      const compacted = buildCompacted(plan, entry.summary, remainder)
-      const newTotal = compacted.reduce((n, m) => n + messageTokens(m), 0)
+    if (entry?.blocks?.length && entry.coveredCount > plan.headEnd && entry.coveredCount <= plan.split &&
+        entry.coveredHash === hashMessages(working, entry.coveredCount)) {
+      const remainder = working.slice(entry.coveredCount, plan.split)
+      const compacted = buildCompacted(plan, entry, remainder)
+      const newTotal = messagesTokens(compacted)
       if (newTotal < plan.total && newTotal <= hard) {
-        log(`   compacted context from cache: ~${plan.total} -> ~${newTotal} tokens (${remainder.length} recent-old messages kept verbatim)`)
-        // Warm the next increment in the background for the following turns.
-        schedulePreCompaction(key, req, auth, fallbackAuth, model, bridge, messages, plan, summarizeFn)
+        log(`   compacted context from cache: ~${plan.total} -> ~${newTotal} tokens (${entry.blocks.length} block(s), ${remainder.length} recent-old messages kept verbatim)`)
+        schedulePreCompaction(key, req, auth, fallbackAuth, model, bridge, working, plan, summarizeFn)
         return compacted
       }
     }
-    // No usable cache (or remainder too big): synchronous incremental
-    // summary — only the uncovered segment when a prior summary exists.
-    const refreshed = await refreshCompactCache(key, req, auth, fallbackAuth, model, bridge, messages, plan, summarizeFn, true)
-    const compacted = buildCompacted(plan, refreshed.summary)
-    const newTotal = compacted.reduce((n, m) => n + messageTokens(m), 0)
-    if (newTotal >= plan.total) return null
-    log(`   compacted context: ~${plan.total} -> ~${newTotal} tokens (${plan.old.length} messages summarized, ${plan.tail.length} kept verbatim)`)
-    return compacted
+    // Synchronous incremental summary — only the uncovered segment.
+    try {
+      const refreshed = await refreshCompactCache(key, req, auth, fallbackAuth, model, bridge, working, plan, summarizeFn, true)
+      const compacted = buildCompacted(plan, refreshed)
+      const newTotal = messagesTokens(compacted)
+      if (newTotal < plan.total) {
+        log(`   compacted context: ~${plan.total} -> ~${newTotal} tokens (${plan.old.length} messages summarized into ${refreshed.blocks.length} block(s), ${plan.tail.length} kept verbatim)`)
+        return compacted
+      }
+    } catch (err) {
+      log(`   synchronous summary failed (${err.message}); dropping oldest turns`)
+    }
+    // Fallback: drop oldest whole turns until under the hard bar.
+    const dropped = dropOldestTurns(working, plan.headEnd, plan.split, hard)
+    if (dropped) {
+      log(`   dropped oldest turns: ~${plan.total} -> ~${messagesTokens(dropped)} tokens`)
+      return dropped
+    }
+    return working === messages ? null : working
   } catch (err) {
     log(`   context compaction failed (${err.message}); sending original request`)
     return null
@@ -2379,8 +2694,15 @@ async function handleChat(req, res, responsesRoute = false) {
   const mergedTools = bridge.length
     ? [...bridge, ...callerTools.filter((t) => !manifestNames.has(t?.function?.name ?? t?.name))]
     : callerTools
-  const compacted = await maybeCompactMessages(req, auth, fallbackAuth, candidates[0], chatBody.messages, bridge)
+  const compacted = await maybeCompactMessages(req, auth, fallbackAuth, candidates[0], chatBody.messages, bridge, undefined, { tools: mergedTools })
   if (compacted) chatBody.messages = compacted
+  // Long session: trade output length for input room instead of 429ing.
+  if (Array.isArray(chatBody.messages)) {
+    const promptEst = messagesTokens(chatBody.messages) + estimateTokens(mergedTools)
+    const fitted = fitMaxOutput(candidates[0], promptEst, chatBody.max_completion_tokens ?? chatBody.max_tokens, chatBody.tool_choice)
+    const asked = Number(chatBody.max_completion_tokens ?? chatBody.max_tokens)
+    if (!Number.isFinite(asked) || fitted < asked) chatBody.max_completion_tokens = fitted
+  }
   const requestBody = bridge.length ? { ...chatBody, tools: mergedTools } : chatBody
   // Same as before: the pin is the caller's own request; only a callerless
   // bridged request changes `tool_choice` (see the loop below).
@@ -3930,6 +4252,7 @@ async function fetchModels() {
       if (res.ok) {
         const parsed = await res.json()
         const upstreamModels = parsed.data ?? []
+        recordModelMeta(upstreamModels)
         const allowed = ALLOWED()
         const dead = new Set(syncState.dead)
         let free
@@ -3967,6 +4290,7 @@ async function syncModels() {
     })
     if (!res.ok) throw new Error(`upstream /models → ${res.status}`)
     const parsed = await res.json()
+    recordModelMeta(parsed.data ?? [])
     const upstreamIds = new Set((parsed.data ?? []).map((m) => m.id))
     const isFree = (id) => VALID_MODEL_ID.test(id) && !NOT_CHAT_SERVABLE.some((re) => re.test(id))
     const current = [...config.fallbackModels].filter(isFree)
@@ -4167,21 +4491,36 @@ async function refreshUA(force = false) {
   if (!force && uaAutoState.at && now - uaAutoState.at < config.uaRefreshMs) return uaAutoState.version
   uaAutoState.at = now
   try {
-    const res = await fetch("https://registry.npmjs.org/opencode-ai/latest", {
-      headers: { accept: "application/json" },
-      signal: AbortSignal.timeout(10_000),
-    })
-    if (!res.ok) return uaAutoState.version
-    const data = await res.json()
-    const v = String(data?.version ?? "")
-    if (!/^\d+\.\d+\.\d+/.test(v)) return uaAutoState.version
+    // The v2 CLI ships as @opencode/cli; the old opencode-ai package is the
+    // retired 1.x line and can never bump a v2-style UA.
+    let v = ""
+    for (const pkg of ["@opencode%2Fcli", "opencode-ai"]) {
+      try {
+        const res = await fetch(`https://registry.npmjs.org/${pkg}/latest`, {
+          headers: { accept: "application/json" },
+          signal: AbortSignal.timeout(10_000),
+        })
+        if (!res.ok) continue
+        const data = await res.json()
+        const candidate = String(data?.version ?? "")
+        if (/^\d+\.\d+\.\d+/.test(candidate)) { v = candidate; break }
+      } catch {}
+    }
+    if (!v) return uaAutoState.version
     uaAutoState.version = v
-    // The v2 CLI advertises `opencode/latest/<version>/cli`; npm only publishes
-    // the 1.x line, so it cannot bump a v2-style UA. Leave those installs alone.
-    const next = `opencode/latest/${v}/cli`
-    const v2Style = /^opencode\/latest\//.test(config.ua)
-    if (!v2Style && next !== config.ua && /^opencode\/\d+\.\d+\.\d+/.test(config.ua)) {
-      log(`auto-UA: opencode ${v} released — updating User-Agent`)
+    // Never advertise a CLI newer than the captured preamble/tools: UA and
+    // harness version mismatch is a fingerprint tell. A newer release means
+    // "re-run scripts/capture-opencode.mjs", after which agent-capture.json
+    // lifts the bound and the UA follows.
+    const capture = capturedCliVersion()
+    const target = compareVersions(v, capture) > 0 ? capture : v
+    if (compareVersions(v, capture) > 0) {
+      log(`auto-UA: opencode ${v} released, capture is ${capture} — run scripts/capture-opencode.mjs to refresh preamble/tools before bumping UA`)
+    }
+    const next = `opencode/latest/${target}/cli`
+    const ours = /^opencode\/(latest\/)?\d+\.\d+\.\d+/.test(config.ua)
+    if (ours && next !== config.ua) {
+      log(`auto-UA: updating User-Agent to ${next}`)
       try { saveConfig({ ua: next }) } catch {}
     }
     return v
@@ -4717,6 +5056,15 @@ export {
   estimateTokens,
   planCompaction,
   maybeCompactMessages,
+  slimMessages,
+  extractVerbatim,
+  dropOldestTurns,
+  hashMessages,
+  contextBudget,
+  fitMaxOutput,
+  modelMeta,
+  recordModelMeta,
+  capturedCliVersion,
   sessionFingerprint,
   compactCache,
   handleMessages,

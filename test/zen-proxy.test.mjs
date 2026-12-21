@@ -519,19 +519,19 @@ describe("effectiveDefault", () => {
 })
 
 describe("auto-UA tracking", () => {
-  test("refreshUA adopts a newer opencode version and persists it", async () => {
+  test("refreshUA queries @opencode/cli and never outruns the capture", async () => {
     zp.saveConfig({ autoUA: true, ua: "opencode/1.18.30" })
     globalThis.fetch = routeFetch([
-      ["registry.npmjs.org/opencode-ai/latest", jsonResponse({ version: "9.9.9" })],
+      ["registry.npmjs.org/@opencode%2Fcli/latest", jsonResponse({ version: "9.9.9" })],
     ])
     await zp.refreshUA(true)
-    assert.equal(zp.config.ua, "opencode/latest/9.9.9/cli", "UA must track the latest opencode version in the v2 CLI format")
+    assert.equal(zp.config.ua, `opencode/latest/${zp.capturedCliVersion()}/cli`, "UA is bound by the captured harness version")
   })
 
   test("refreshUA leaves custom User-Agents untouched", async () => {
     zp.saveConfig({ autoUA: true, ua: "my-agent/1.0" })
     globalThis.fetch = routeFetch([
-      ["registry.npmjs.org/opencode-ai/latest", jsonResponse({ version: "9.9.9" })],
+      ["registry.npmjs.org/@opencode%2Fcli/latest", jsonResponse({ version: "9.9.9" })],
     ])
     await zp.refreshUA(true)
     assert.equal(zp.config.ua, "my-agent/1.0", "custom UA must not be overwritten")
